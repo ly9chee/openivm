@@ -1952,7 +1952,13 @@ BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cas
 			auto is_null_constant = [](Expression &arg) {
 				Expression *e = &arg;
 				while (BoundCastExpression::IsCast(*e)) {
-					e = BoundCastExpression::ChildMutable(e->Cast<BoundFunctionExpression>()).get();
+					auto &cast = e->Cast<BoundFunctionExpression>();
+					// Only a cast with default NULL handling keeps NULL as NULL. A cast to UNION has
+					// special handling and turns NULL into a tagged, non-NULL value.
+					if (cast.Function().GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING) {
+						return false;
+					}
+					e = BoundCastExpression::ChildMutable(cast).get();
 				}
 				return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 				       e->Cast<BoundConstantExpression>().GetValue().IsNull();
