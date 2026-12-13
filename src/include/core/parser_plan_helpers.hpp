@@ -30,6 +30,8 @@ void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement)
 void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
+// openivm_neg_sign(DOUBLE) -> BOOLEAN, the sign bit (see openivm::NEGATIVE_SIGN_FUNCTION).
+ScalarFunction NegativeSignFunction();
 
 BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cast_type = nullptr);
 bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys);

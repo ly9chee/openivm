@@ -18,6 +18,7 @@
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -171,6 +172,14 @@ ScalarFunction CandidateValueKeyFunction() {
 	return ScalarFunction("openivm_internal_value_key", {LogicalType::ANY}, LogicalType::BLOB, CandidateValueKey);
 }
 
+ScalarFunction NegativeSignFunction() {
+	return ScalarFunction(openivm::NEGATIVE_SIGN_FUNCTION, {LogicalType::DOUBLE}, LogicalType::BOOLEAN,
+	                      [](DataChunk &input, ExpressionState &, Vector &result) {
+		                      UnaryExecutor::Execute<double, bool>(input.data[0], result, input.size(),
+		                                                           [](double value) { return std::signbit(value); });
+	                      });
+}
+
 TableFunction SourceColumnsFunction() {
 	TableFunction function("openivm_source_columns", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                       [](ClientContext &, TableFunctionInput &, DataChunk &) {
@@ -319,9 +328,114 @@ static void RewriteSourceColumns(Binder &binder, SQLStatement &statement) {
 
 } // namespace
 
+// Moves each column reference to the binding `remap` assigns it, in one step per reference.
+class BindingRemapper : public LogicalOperatorVisitor {
+public:
+	explicit BindingRemapper(const column_binding_map_t<ColumnBinding> &remap) : remap(remap) {
+	}
+	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *expr_ptr) override {
+		auto entry = remap.find(expr.Binding());
+		if (entry != remap.end()) {
+			expr.BindingMutable() = entry->second;
+		}
+		return nullptr;
+	}
+
+private:
+	const column_binding_map_t<ColumnBinding> &remap;
+};
+
+// Collects every column binding the plan's expressions reference.
+class ReferencedBindingCollector : public LogicalOperatorVisitor {
+public:
+	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *expr_ptr) override {
+		bindings.insert(expr.Binding());
+		return nullptr;
+	}
+	column_binding_set_t bindings;
+};
+
+// DuckDB groups a BIT value by its byte-comparable sort key and selects the value itself through a hidden
+// FIRST(x) aggregate aliased __collated_group, routing every reference to the group through that FIRST. The sort
+// key is injective, so grouping by x is equivalent and leaves an ordinary group key that incremental maintenance
+// supports. Only this binder-generated state is rewritten: a sort key the query itself groups by has no hidden
+// FIRST, or is referenced as a BLOB output. Other group collations (intervals, TIMETZ, VARIANT, collated strings)
+// merge distinct values, and FIRST picks among them; those stay as bound.
+static void CollectInjectiveGroupCollations(LogicalOperator &op, const column_binding_set_t &referenced,
+                                            column_binding_map_t<ColumnBinding> &remap) {
+	for (auto &child : op.children) {
+		CollectInjectiveGroupCollations(*child, referenced, remap);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto &aggregate = op.Cast<LogicalAggregate>();
+	if (aggregate.grouping_sets.size() > 1) {
+		return;
+	}
+	vector<bool> removed(aggregate.expressions.size(), false);
+	for (idx_t group_idx = 0; group_idx < aggregate.groups.size(); group_idx++) {
+		auto &group = aggregate.groups[group_idx];
+		if (group->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+		    referenced.count(ColumnBinding(aggregate.group_index, ProjectionIndex(group_idx)))) {
+			continue;
+		}
+		auto &sort_key = group->Cast<BoundFunctionExpression>();
+		if (sort_key.Function().GetName().GetIdentifierName() != "bitstring_byte_comparable" ||
+		    sort_key.GetChildren().size() != 1) {
+			continue;
+		}
+		auto &value = sort_key.GetChildrenMutable()[0];
+		for (idx_t aggr_idx = 0; aggr_idx < aggregate.expressions.size(); aggr_idx++) {
+			auto &expression = *aggregate.expressions[aggr_idx];
+			if (removed[aggr_idx] || expression.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
+			    expression.GetAlias().GetIdentifierName() != "__collated_group") {
+				continue;
+			}
+			auto &first = expression.Cast<BoundAggregateExpression>();
+			if (first.Function().GetName().GetIdentifierName() == "first" && first.GetChildren().size() == 1 &&
+			    first.GetChildren()[0]->Equals(*value)) {
+				removed[aggr_idx] = true;
+				remap[ColumnBinding(aggregate.aggregate_index, ProjectionIndex(aggr_idx))] =
+				    ColumnBinding(aggregate.group_index, ProjectionIndex(group_idx));
+				group = std::move(value);
+				break;
+			}
+		}
+	}
+	idx_t kept = 0;
+	for (idx_t aggr_idx = 0; aggr_idx < aggregate.expressions.size(); aggr_idx++) {
+		if (removed[aggr_idx]) {
+			continue;
+		}
+		if (kept != aggr_idx) {
+			remap[ColumnBinding(aggregate.aggregate_index, ProjectionIndex(aggr_idx))] =
+			    ColumnBinding(aggregate.aggregate_index, ProjectionIndex(kept));
+			aggregate.expressions[kept] = std::move(aggregate.expressions[aggr_idx]);
+		}
+		kept++;
+	}
+	aggregate.expressions.resize(kept);
+}
+
+static void StripInjectiveGroupCollations(LogicalOperator &plan) {
+	ReferencedBindingCollector collector;
+	collector.VisitOperator(plan);
+	column_binding_map_t<ColumnBinding> remap;
+	CollectInjectiveGroupCollations(plan, collector.bindings, remap);
+	if (remap.empty()) {
+		return;
+	}
+	BindingRemapper(remap).VisitOperator(plan);
+	plan.ResolveOperatorTypes();
+	OPENIVM_DEBUG_PRINT("[PlanRewrite] Grouped BIT keys by value instead of their sort key (%zu remapped)\n",
+	                    remap.size());
+}
+
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement) {
 	RewriteSourceColumns(*planner.binder, *statement);
 	planner.CreatePlan(std::move(statement));
+	StripInjectiveGroupCollations(*planner.plan);
 }
 
 void RejectRowIdReferences(LogicalOperator &op) {
