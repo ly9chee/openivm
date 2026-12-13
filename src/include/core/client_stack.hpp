@@ -39,7 +39,7 @@ inline void *RunClientStackJob(void *argument) {
 // the client thread included, and wasm or thread-less builds have no threads, so those run it inline.
 inline void RunWithClientStack(const std::function<void()> &work) {
 #ifdef OPENIVM_CLIENT_STACK_THREAD
-	size_t stack_size = 8 * 1024 * 1024;
+	size_t stack_size = size_t {8} * 1024 * 1024;
 	rlimit limit;
 	if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur > stack_size) {
 		stack_size = limit.rlim_cur;
@@ -66,7 +66,7 @@ inline void RunWithClientStack(const std::function<void()> &work) {
 	}
 	// Binding on the current stack instead could overflow it and take the process down.
 	throw IOException("OpenIVM could not start a thread with a %llu-byte stack to bind on: %s",
-	                  static_cast<unsigned long long>(stack_size), strerror(result));
+	                  static_cast<uint64_t>(stack_size), strerror(result));
 #else
 	work();
 #endif
