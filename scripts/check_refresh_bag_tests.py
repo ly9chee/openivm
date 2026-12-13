@@ -115,6 +115,11 @@ def empty_differences(record, target):
     )
     if tokens[-1:] == (";",):
         tokens = tokens[:-1]
+    if tokens[:1] == ("with",):
+        # Only the outer query can assert that a difference is empty.
+        start = next((i for i, token in top_level(tokens)
+                      if token in {"select", "from", "insert", "update", "delete", "values"}), len(tokens))
+        tokens = tokens[start:]
     if not expected.strip():
         sources = (tokens,)
     elif tokens[:1] == ("select",) and all(value == "0" for value in expected.split()):

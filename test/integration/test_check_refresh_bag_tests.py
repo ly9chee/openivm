@@ -23,6 +23,13 @@ class RefreshBagLintTest(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertEqual(list(unchecked_refreshes(REFRESH + check, {2})), [])
 
+    def test_cte_counts_only_use_the_outer_query(self):
+        prefix = "WITH src AS (SELECT * FROM t), expected AS (SELECT * FROM src) "
+        checks = (zero(FORWARD) + zero(REVERSE)).replace("query I\n", "query I\n" + prefix)
+        self.assertEqual(list(unchecked_refreshes(REFRESH + checks, {2})), [])
+        hidden = f"query I\nWITH unused AS ({REVERSE}) SELECT 0;\n----\n0\n"
+        self.assertEqual(list(unchecked_refreshes(REFRESH + zero(FORWARD) + hidden, {2})), [(2, "main.mv")])
+
     def test_rejects_missing_or_unasserted_reverse_check(self):
         for check in (
             zero(FORWARD) + zero(FORWARD),
