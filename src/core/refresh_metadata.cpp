@@ -908,6 +908,11 @@ string RefreshMetadata::GetViewQuery(const string &view_name) {
 }
 
 string RefreshMetadata::GetViewQuery(const string &view_name, Value &search_path) {
+	vector<Value> values;
+	if (RecordValues(view_name, "", {"sql_string", "creation_search_path"}, values)) {
+		search_path = values[1];
+		return StringOr(values[0], "");
+	}
 	auto definition = con.Query("SELECT sql_string, creation_search_path FROM " + string(openivm::VIEWS_TABLE) +
 	                            " WHERE " + ViewKeyPredicate(view_name));
 	if (!definition->HasError() && definition->RowCount() == 1) {

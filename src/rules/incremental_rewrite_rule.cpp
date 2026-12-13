@@ -101,11 +101,12 @@ unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientC
                                                                          const string &missing_error,
                                                                          Value &search_path) {
 	RefreshMetadata::UseCatalog(context, con, view_catalog);
-	if (RefreshMetadata::TransactionMayHoldMetadata(context)) {
-		RefreshMetadata(con).SnapshotTransaction(context);
-	}
 	RefreshMetadata metadata(con);
-	metadata.UseView(RefreshMetadata::PlanningView(context, view));
+	if (RefreshMetadata::TransactionMayHoldMetadata(context)) {
+		metadata.SnapshotTransaction(context);
+	} else {
+		metadata.UseView(RefreshMetadata::PlanningView(context, view));
+	}
 	auto view_query = metadata.GetViewQuery(view, search_path);
 	if (view_query.empty()) {
 		throw Exception(ExceptionType::CATALOG, missing_error);
