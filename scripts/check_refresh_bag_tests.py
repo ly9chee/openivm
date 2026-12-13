@@ -57,6 +57,28 @@ def split_at(tokens, separators, width):
     yield tokens[start:]
 
 
+def split_with(tokens):
+    if tokens[:1] != ("with",):
+        return (), tokens
+    start = next((i for i, token in top_level(tokens)
+                  if token in {"select", "from", "insert", "update", "delete", "values"}), len(tokens))
+    return tokens[:start], tokens[start:]
+
+
+def operand_key(scope, arm):
+    # EXCEPT ALL compares by position. Keep aliases used by other expressions or clauses.
+    local, body = split_with(arm)
+    skip = set()
+    for i, token in top_level(body):
+        if token == "from":
+            break
+        if token == "as" and i + 1 < len(body):
+            alias = body[i + 1].strip('"')
+            if not any(t.strip('"') == alias for t in body[i + 2:]):
+                skip.update((i, i + 1))
+    return scope, local, tuple(t for i, t in enumerate(body) if i not in skip)
+
+
 def bag_differences(tokens):
     tokens = unwrap(tokens)
     outer_tokens = tuple(top_level(tokens))
@@ -72,7 +94,7 @@ def bag_differences(tokens):
     elif len(operators) == 1 and tokens[operators[0]:operators[0] + 2] == ("except", "all"):
         left, right = (unwrap(arm) for arm in split_at(tokens, operators, 2))
         if all(
-            arm and arm[0] in ("select", "from")
+            split_with(arm)[1][:1] in (("select",), ("from",))
             and not any(token in SET_OPERATORS | {"limit", "offset", "fetch"}
                         for _, token in top_level(arm))
             for arm in (left, right)
@@ -90,6 +112,7 @@ def count_source(tokens):
 
 
 def reads_view(arm, target):
+    _, arm = split_with(arm)
     for i, token in top_level(arm):
         if token == "from":
             match = FROM.match(" ".join(arm[i:]))
@@ -115,11 +138,7 @@ def empty_differences(record, target):
     )
     if tokens[-1:] == (";",):
         tokens = tokens[:-1]
-    if tokens[:1] == ("with",):
-        # Only the outer query can assert that a difference is empty.
-        start = next((i for i, token in top_level(tokens)
-                      if token in {"select", "from", "insert", "update", "delete", "values"}), len(tokens))
-        tokens = tokens[start:]
+    scope, tokens = split_with(tokens)
     if not expected.strip():
         sources = (tokens,)
     elif tokens[:1] == ("select",) and all(value == "0" for value in expected.split()):
@@ -137,7 +156,7 @@ def empty_differences(record, target):
     for source in sources:
         for left, right in bag_differences(source):
             if reads_view(left, target) != reads_view(right, target):
-                yield left, right
+                yield operand_key(scope, left), operand_key(scope, right)
 
 
 def refresh_checks(test):

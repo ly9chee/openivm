@@ -30,6 +30,24 @@ class RefreshBagLintTest(unittest.TestCase):
         hidden = f"query I\nWITH unused AS ({REVERSE}) SELECT 0;\n----\n0\n"
         self.assertEqual(list(unchecked_refreshes(REFRESH + zero(FORWARD) + hidden, {2})), [(2, "main.mv")])
 
+    def test_cte_operand_and_outer_scope(self):
+        source = "(WITH items AS (SELECT * FROM src) SELECT * FROM items)"
+        checks = (zero(FORWARD) + zero(REVERSE)).replace("SELECT * FROM expected", source)
+        self.assertEqual(list(unchecked_refreshes(REFRESH + checks, {2})), [])
+        prefix = "WITH expected AS (SELECT * FROM src) "
+        first = zero(FORWARD).replace("SELECT count", prefix + "SELECT count")
+        second = zero(REVERSE).replace("SELECT count", prefix + "SELECT count")
+        changed = second.replace("FROM src", "FROM src WHERE false")
+        self.assertEqual(list(unchecked_refreshes(REFRESH + first + changed, {2})), [(2, "main.mv")])
+
+    def test_positional_aliases(self):
+        projected = "SELECT region, SUM(amount) AS total FROM sales GROUP BY region"
+        first = zero(FORWARD.replace("SELECT * FROM expected", projected))
+        second = zero(REVERSE.replace("SELECT * FROM expected", projected.replace(" AS total", "")))
+        self.assertEqual(list(unchecked_refreshes(REFRESH + first + second, {2})), [])
+        checks = (first + second).replace("GROUP BY region", "GROUP BY region HAVING total > 0")
+        self.assertEqual(list(unchecked_refreshes(REFRESH + checks, {2})), [(2, "main.mv")])
+
     def test_rejects_missing_or_unasserted_reverse_check(self):
         for check in (
             zero(FORWARD) + zero(FORWARD),
