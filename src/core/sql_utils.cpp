@@ -1275,9 +1275,9 @@ vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
 
 string SqlUtils::SanitizeColumnName(const string &raw, const string &fallback, const string &extra) {
 	string clean;
-	for (unsigned char c : raw) {
-		if (std::isalnum(c) || extra.find(c) != string::npos) {
-			clean += static_cast<char>(c);
+	for (char c : raw) {
+		if (std::isalnum(static_cast<unsigned char>(c)) || extra.find(c) != string::npos) {
+			clean += c;
 		} else if (!clean.empty() && clean.back() != '_') {
 			clean += '_';
 		}

@@ -78,7 +78,8 @@ static bool HasVisibleNonGroupNonAggregateOutput(const DeltaViewModel &model, co
 
 static bool GroupColumnsAreVisibleOutputs(const vector<string> &group_columns, const vector<string> &output_names,
                                           idx_t visible_output_count) {
-	auto end = output_names.begin() + MinValue<idx_t>(output_names.size(), visible_output_count);
+	auto end =
+	    output_names.begin() + NumericCast<ptrdiff_t>(MinValue<idx_t>(output_names.size(), visible_output_count));
 	case_insensitive_set_t visible(output_names.begin(), end);
 	return !group_columns.empty() && std::all_of(group_columns.begin(), group_columns.end(),
 	                                             [&](const string &name) { return visible.count(name); });

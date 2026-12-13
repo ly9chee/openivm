@@ -152,9 +152,13 @@ static bool CarriesQualifierAt(const string &sql, idx_t pos, const string &quali
 			}
 			i = next;
 			pos = after;
-		} else if (pos >= sql.size() || std::tolower(static_cast<unsigned char>(sql[pos++])) !=
-		                                    std::tolower(static_cast<unsigned char>(qualifier[i++]))) {
-			return false;
+		} else {
+			if (pos >= sql.size() || std::tolower(static_cast<unsigned char>(sql[pos])) !=
+			                             std::tolower(static_cast<unsigned char>(qualifier[i]))) {
+				return false;
+			}
+			++pos;
+			++i;
 		}
 	}
 	return true;

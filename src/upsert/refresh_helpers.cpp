@@ -1660,7 +1660,7 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 	const auto &view_name = target.view_name;
 	vector<GroupRecomputeDeltaSpec> delta_specs;
 	string ducklake_catalog;
-	string ducklake_schema = target.SourceSchema();
+	const auto &ducklake_schema = target.SourceSchema();
 	for (auto &dt : delta_table_names) {
 		GroupRecomputeDeltaSpec spec;
 		auto source = metadata.GetSourceLocation(view_name, dt);

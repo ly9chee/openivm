@@ -1408,7 +1408,8 @@ RefreshMetadata::StoredViewLocation RefreshMetadata::GetStoredViewLocation(const
 		catalog = result->RowCount() ? result->Collection().GetValue(0, 0) : Value();
 		schema = result->RowCount() ? result->Collection().GetValue(1, 0) : Value();
 	}
-	StoredViewLocation loc {StringOr(*catalog, fallback_catalog), StringOr(*schema, fallback_schema)};
+	StoredViewLocation loc {StringOr(catalog.value_or(Value()), fallback_catalog),
+	                        StringOr(schema.value_or(Value()), fallback_schema)};
 	if (loc.catalog_name.empty()) {
 		loc.catalog_name = SqlUtils::CurrentDatabase(con);
 	}

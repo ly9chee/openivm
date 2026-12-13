@@ -1594,7 +1594,7 @@ string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &ke
 		auto positive_zeros = counts.positive.find(key);
 		if (negative_zeros != counts.negative.end() && positive_zeros != counts.positive.end() &&
 		    dialect == SqlDialect::DUCKDB) {
-			auto type = counts.KeyType(key);
+			const auto &type = counts.KeyType(key);
 			auto negative_count = SqlUtils::QuoteIdentifier(negative_zeros->second, dialect);
 			auto positive_count = SqlUtils::QuoteIdentifier(positive_zeros->second, dialect);
 			auto to_positive =
