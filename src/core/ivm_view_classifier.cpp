@@ -212,8 +212,23 @@ static void AddJoinKeyGroupColumns(const CreateMVPlanFacts &facts, const vector<
 			continue;
 		}
 		auto &bcr = expr->Cast<BoundColumnRefExpression>();
-		auto it = join_key_cols.find(bcr.Binding().table_index);
-		if (it == join_key_cols.end() || !it->second.count(bcr.Binding().column_index)) {
+		// A projection over the join that passes the key through unchanged (SELECT * over a view or a
+		// subquery) is still the join key (#376). Follow bare column references down to it.
+		auto binding = bcr.Binding();
+		for (int depth = 0; depth < 16 && !join_key_cols.count(binding.table_index); depth++) {
+			auto projection_it = facts.projections_by_index.find(binding.table_index);
+			if (projection_it == facts.projections_by_index.end() ||
+			    binding.column_index >= projection_it->second->expressions.size()) {
+				break;
+			}
+			auto &inner = *projection_it->second->expressions[binding.column_index];
+			if (inner.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+				break;
+			}
+			binding = inner.Cast<BoundColumnRefExpression>().Binding();
+		}
+		auto it = join_key_cols.find(binding.table_index);
+		if (it == join_key_cols.end() || !it->second.count(binding.column_index)) {
 			continue;
 		}
 
