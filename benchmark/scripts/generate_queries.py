@@ -1267,7 +1267,7 @@ def composite_final_queries() -> list[str]:
         "SELECT o.O_W_ID, o.O_ID, lines.cnt, lines.total FROM OORDER o CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt, SUM(OL_AMOUNT) AS total FROM ORDER_LINE WHERE OL_O_ID = o.O_ID AND OL_W_ID = o.O_W_ID) lines;",
         "SELECT i.I_ID, i.I_NAME, i.I_PRICE, revenue.tot, revenue.avg FROM ITEM i, LATERAL (SELECT COALESCE(SUM(OL_AMOUNT), 0) AS tot, COALESCE(AVG(OL_AMOUNT), 0) AS avg FROM ORDER_LINE WHERE OL_I_ID = i.I_ID) revenue;",
         "SELECT c.C_W_ID, c.C_STATE, agg.cust_cnt FROM (SELECT DISTINCT C_W_ID, C_STATE FROM CUSTOMER) c JOIN LATERAL (SELECT COUNT(*) AS cust_cnt FROM CUSTOMER WHERE C_W_ID = c.C_W_ID AND C_STATE = c.C_STATE) agg ON TRUE;",
-        "SELECT d.D_W_ID, d.D_ID, first_cust.c_id, first_cust.c_last FROM DISTRICT d JOIN LATERAL (SELECT C_ID AS c_id, C_LAST AS c_last FROM CUSTOMER WHERE C_W_ID = d.D_W_ID AND C_D_ID = d.D_ID LIMIT 1) first_cust ON TRUE;",
+        "SELECT d.D_W_ID, d.D_ID, first_cust.c_id, first_cust.c_last FROM DISTRICT d JOIN LATERAL (SELECT C_ID AS c_id, C_LAST AS c_last FROM CUSTOMER WHERE C_W_ID = d.D_W_ID AND C_D_ID = d.D_ID ORDER BY C_ID LIMIT 1) first_cust ON TRUE;",
     ]
     queries.extend(more_lateral)
 
