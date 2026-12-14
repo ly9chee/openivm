@@ -47,12 +47,66 @@ static bool ResolvesToAggregateValueBinding(TableIndex table_index, ProjectionIn
 	return false;
 }
 
+// A scalar expression over aggregate values and constants changes the payload, not the group key.
+static bool CollectAggregateExpressionInputs(const Expression &expr, const CreateMVPlanFacts &facts,
+                                             bool &has_aggregate, idx_t depth = 0) {
+	if (depth > 16 || expr.IsVolatile() || expr.RequiresRebind()) {
+		return false;
+	}
+	if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (ResolvesToAggregateValueBinding(binding.table_index, binding.column_index, facts)) {
+			has_aggregate = true;
+			return true;
+		}
+		auto projection = facts.projections_by_index.find(binding.table_index);
+		return projection != facts.projections_by_index.end() &&
+		       binding.column_index < projection->second->expressions.size() &&
+		       CollectAggregateExpressionInputs(*projection->second->expressions[binding.column_index], facts,
+		                                        has_aggregate, depth + 1);
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return true;
+	}
+	// The binding check already unwraps COALESCE(x, NULL). A real default changes
+	// unmatched rows and must keep the current-diff path (#367).
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		return false;
+	}
+	bool valid = true;
+	bool has_child = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		has_child = true;
+		valid = valid && CollectAggregateExpressionInputs(child, facts, has_aggregate, depth + 1);
+	});
+	return has_child && valid;
+}
+
+static bool VisibleOutputIsDerivedAggregate(const CreateMVPlanFacts &facts, const ColumnBinding &binding) {
+	auto projection = facts.projections_by_index.find(binding.table_index);
+	if (projection == facts.projections_by_index.end() ||
+	    binding.column_index >= projection->second->expressions.size()) {
+		return false;
+	}
+	bool has_aggregate = false;
+	return CollectAggregateExpressionInputs(*projection->second->expressions[binding.column_index], facts,
+	                                        has_aggregate) &&
+	       has_aggregate;
+}
+
 static void AddVisibleNonAggregateOutputNames(vector<string> &group_columns, const CreateMVPlanFacts &facts,
-                                              const vector<string> &output_names, idx_t visible_output_count) {
-	auto bindings = facts.root ? facts.root->GetColumnBindings() : vector<ColumnBinding>();
+                                              const vector<string> &output_names, idx_t visible_output_count,
+                                              bool allow_derived_aggregates = false) {
+	auto *root = facts.root;
+	if (allow_derived_aggregates && root && root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE &&
+	    root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	auto bindings = root ? root->GetColumnBindings() : vector<ColumnBinding>();
 	auto is_aggregate = [&](idx_t i) {
 		if (i < bindings.size()) {
-			return ResolvesToAggregateValueBinding(bindings[i].table_index, bindings[i].column_index, facts);
+			return ResolvesToAggregateValueBinding(bindings[i].table_index, bindings[i].column_index, facts) ||
+			       (allow_derived_aggregates && VisibleOutputIsDerivedAggregate(facts, bindings[i]));
 		}
 		if (facts.first_projection && i < facts.first_projection->expressions.size()) {
 			auto *ref = GetColumnRefThroughCasts(facts.first_projection->expressions[i].get());
@@ -98,7 +152,17 @@ static void AddJoinKeyGroupColumns(const CreateMVPlanFacts &facts, const vector<
 		if (!cond.IsComparison()) {
 			continue;
 		}
-		for (auto *side : {cond.LeftReference().get(), cond.RightReference().get()}) {
+		// In a latest-row join, a.g = max(g) compares a payload that can change
+		// without changing the group. Neither side supplies a stable group key.
+		auto sides = {cond.LeftReference().get(), cond.RightReference().get()};
+		if (std::any_of(sides.begin(), sides.end(), [&](auto *side) {
+			    auto *ref = GetColumnRefThroughCasts(side);
+			    return ref &&
+			           ResolvesToAggregateValueBinding(ref->Binding().table_index, ref->Binding().column_index, facts);
+		    })) {
+			continue;
+		}
+		for (auto *side : sides) {
 			if (side->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 				keys.insert(side->Cast<BoundColumnRefExpression>().Binding());
 			}
@@ -107,8 +171,25 @@ static void AddJoinKeyGroupColumns(const CreateMVPlanFacts &facts, const vector<
 	auto &expressions = top_proj_ptr->expressions;
 	for (idx_t i = 0; i < expressions.size(); i++) {
 		auto &expr = *expressions[i];
-		if (expr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-		    !keys.count(expr.Cast<BoundColumnRefExpression>().Binding())) {
+		if (expr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			continue;
+		}
+		// A projection over the join that passes the key through unchanged (SELECT * over a view or a
+		// subquery) is still the join key (#376). Follow bare column references down to it.
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		for (int depth = 0; depth < 16 && !keys.count(binding); depth++) {
+			auto projection_it = facts.projections_by_index.find(binding.table_index);
+			if (projection_it == facts.projections_by_index.end() ||
+			    binding.column_index >= projection_it->second->expressions.size()) {
+				break;
+			}
+			auto &inner = *projection_it->second->expressions[binding.column_index];
+			if (inner.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+				break;
+			}
+			binding = inner.Cast<BoundColumnRefExpression>().Binding();
+		}
+		if (!keys.count(binding)) {
 			continue;
 		}
 		auto col_name = expr.GetAlias().GetIdentifierName();
@@ -603,6 +684,15 @@ static bool IsRepresentationSafeUnionKey(LogicalOperator &op, const unordered_se
 }
 
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
+	// An ungrouped result has one global aggregate state. A value obtained by
+	// aggregating source deltas cannot identify the old or the new output row.
+	if (model.type == RefreshType::GROUP_RECOMPUTE) {
+		auto *aggregate = FindViewOutputAggregate(input.facts->root);
+		if (aggregate && aggregate->groups.empty()) {
+			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
+			return;
+		}
+	}
 	if (!model.group_recompute_source_key.empty()) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
 		return;
@@ -637,9 +727,32 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	// With one source, delta rows cannot identify the previous or current inner aggregate value.
 	// Join variants already check which inputs need their full aggregate state.
 	bool inner_aggregate_key = facts.source_occurrences.size() == 1 && facts.has_group_key_from_aggregate;
+	bool projection_needs_diff =
+	    VectorContains(model.strategy_reasons, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK);
+	if (projection_needs_diff && facts.analysis.found_left_join && !facts.analysis.found_full_outer &&
+	    !facts.analysis.found_single_join && root &&
+	    GroupColumnsAreVisibleOutputs(model.group_columns, *input.output_names, input.visible_output_count)) {
+		auto bindings = root->GetColumnBindings();
+		auto visible_count = MinValue<idx_t>(input.output_names->size(), input.visible_output_count);
+		bool has_derived_payload = false;
+		for (idx_t i = 0; i < MinValue<idx_t>(bindings.size(), visible_count); i++) {
+			if (!ContainsCI(model.group_columns, (*input.output_names)[i]) &&
+			    VisibleOutputIsDerivedAggregate(facts, bindings[i])) {
+				has_derived_payload = true;
+				break;
+			}
+		}
+		if (has_derived_payload) {
+			vector<string> names;
+			AddVisibleNonAggregateOutputNames(names, facts, *input.output_names, input.visible_output_count,
+			                                  /*allow_derived_aggregates=*/true);
+			projection_needs_diff = std::any_of(
+			    names.begin(), names.end(), [&](const string &name) { return !ContainsCI(model.group_columns, name); });
+		}
+	}
 	if (inner_aggregate_key || facts.analysis.found_asof_join || input.stored_query_has_top_k ||
 	    aggregate_filter_join || (input.stored_query_has_aggregate_filter && input.has_ducklake_source) ||
-	    VectorContains(model.strategy_reasons, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
+	    projection_needs_diff ||
 	    VectorContains(model.strategy_reasons, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
 	} else if (input.stored_query_has_aggregate_filter) {

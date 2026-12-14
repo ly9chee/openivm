@@ -105,38 +105,9 @@ Use `.quit` to exit the CLI.
 
 ## 5. Try an incremental refresh
 
-In a fresh demo database, paste the following SQL into the DuckDB prompt:
-
-```sql
-CREATE TABLE sales (region VARCHAR, product VARCHAR, amount INT);
-INSERT INTO sales VALUES ('US', 'Widget', 100), ('EU', 'Gadget', 200);
-
-CREATE MATERIALIZED VIEW regional_totals AS
-    SELECT region, SUM(amount) AS total, COUNT(*) AS cnt
-    FROM sales GROUP BY region;
-
--- Batch changes before refreshing once.
-INSERT INTO sales VALUES ('US', 'Bolt', 50), ('JP', 'Gear', 300);
-UPDATE sales SET amount = 110 WHERE product = 'Widget';
-DELETE FROM sales WHERE product = 'Gadget';
-PRAGMA refresh('regional_totals');
-
-SELECT * FROM regional_totals ORDER BY region;
--- JP | 300 | 1
--- US | 160 | 2
-
--- Both checks must return zero rows, including when duplicates are present.
-SELECT * FROM regional_totals
-EXCEPT ALL
-SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region;
-
-SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region
-EXCEPT ALL
-SELECT * FROM regional_totals;
-```
-
-The same example is included in [`docs/build/demo.sql`](demo.sql). From the repository
-root, run it directly (no copying or saving SQL is needed):
+[`docs/build/demo.sql`](demo.sql) creates a grouped materialized view, batches
+source changes, refreshes the view, and checks its result against the defining
+query. Run it from the repository root.
 
 ```bash
 mkdir -p openivm_generated_sql
@@ -156,10 +127,9 @@ script from the DuckDB prompt, after creating the output directory in your termi
 
 ### Inspect the generated SQL
 
-SQL file output is **opt-in**. The included `docs/build/demo.sql` sets
-`openivm_files_path`; the SQL pasted above does not. No default output directory
-is selected. Create a directory in your terminal, then configure it in the DuckDB
-session **before** creating or refreshing a view:
+SQL file output is **opt-in**. The demo sets `openivm_files_path` to
+`openivm_generated_sql`. To choose another directory, create it in your terminal
+and configure the DuckDB session before creating or refreshing a view.
 
 ```bash
 mkdir -p /absolute/path/to/openivm_sql
@@ -215,6 +185,13 @@ refresh in two tables next to the view's `openivm_views` metadata, independently
 the archive follows the selected catalog and schema; qualify the tables below, for
 example as `control.openivm.openivm_compiled_programs` and
 `control.openivm.openivm_compiled_statements`.
+
+The archive records SQL text for inspection and replay. OpenIVM generates the
+refresh program on each run and DuckDB plans the statements when it executes
+them. Incremental SQL can change between runs because it embeds delta watermarks.
+`openivm_views.full_refresh_plan` is a fingerprint used to verify that some
+native full-refresh views can safely skip a refresh when their inputs are
+unchanged.
 
 ```sql
 SELECT view_catalog, view_schema, view_sql_name, operation, version,
@@ -297,6 +274,9 @@ ORDER BY s.stmt_order;
 
 Archived SQL is for inspection and auditing. Later refreshes always compile against
 current state; do not run an archived program to refresh a view.
+
+For eligible native refreshes, the session can reuse execution plans independently
+of SQL archival. See [Refresh plan reuse](../refresh/refresh-strategies.md#refresh-plan-reuse).
 
 ### Inspect or save compiled SQL without files
 

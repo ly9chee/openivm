@@ -322,9 +322,11 @@ namespace {
 
 static string RenderStoredExpressionForDialect(Connection &con, const string &expression_sql,
                                                const string &source_table, const vector<string> &source_columns,
-                                               SqlDialect dialect, const unordered_map<string, string> &replacements) {
+                                               SqlDialect dialect, const unordered_map<string, string> &replacements,
+                                               const Value &creation_search_path) {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
+		ScopedViewSearchPath binding_path(*con.context, creation_search_path);
 		Parser parser(*con.context);
 		// The explicit subquery preserves column order and types for the binding resolver.
 		parser.ParseQuery("SELECT " + expression_sql + " FROM (SELECT " + SqlUtils::JoinQuotedColumns(source_columns) +
@@ -443,11 +445,13 @@ static bool ContainsDuckDBOnlySyntax(const string &sql, SqlDialect dialect) {
 static string RenderStoredViewQueryForDialect(Connection &con, const string &view_query_sql,
                                               const vector<string> &output_names, SqlDialect dialect,
                                               const openivm::TimeTravelPins &time_travel_pins,
+                                              const Value &creation_search_path,
                                               bool infer_spark_case_null_type = false, const string &scan_guard = "",
                                               SqlDialect program_dialect = SqlDialect::DUCKDB,
                                               const vector<GroupRecomputeScanGuard> &scan_guards = {}) {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
+		ScopedViewSearchPath binding_path(*con.context, creation_search_path);
 		auto &context = *con.context;
 		Parser parser(context);
 		parser.ParseQuery(view_query_sql);
@@ -711,7 +715,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
                           Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
                           bool write_query_file, vector<string> *deferred_cleanup,
                           shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
-                          bool *disable_row_group_pruner) {
+                          bool *disable_row_group_pruner, bool reuse_execution_connection) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
@@ -807,6 +811,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// Plan (and run repair or probe queries) under the view's collation; a caller's planning context is restored.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
+	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
@@ -918,8 +923,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                      !StringUtil::Contains(query, openivm::NEGATIVE_SIGN_FUNCTION))) {
 			return query;
 		}
-		return RenderStoredViewQueryForDialect(con, query, {}, SqlDialect::DUCKDB, view_time_travel_pins, false, "",
-		                                       target_dialect);
+		return RenderStoredViewQueryForDialect(con, query, {}, SqlDialect::DUCKDB, view_time_travel_pins,
+		                                       creation_search_path, false, "", target_dialect);
 	};
 	view_query_sql = target_view_query(view_query_sql);
 	// Text-only refresh paths still need restoration. Plan-based paths already carry typed snapshots;
@@ -929,6 +934,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// never visible to anyone. Reusable programs keep the runtime check and the marker.
 	bool direct_native_refresh = !facts_in && owned_connection && !active_facts.compile_only && !cross_system &&
 	                             !target_is_ducklake && duckdb_target;
+	bool private_native_refresh = direct_native_refresh && !reuse_execution_connection;
 	string publication_sql;
 	vector<string> publication_columns;
 	vector<LogicalType> publication_types;
@@ -1000,15 +1006,16 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 					                           " FROM " + publication_prefix +
 					                           DialectQuoteIdent(data_table_bare, target_dialect);
 				} else {
-					publication_source_query = RenderStoredViewQueryForDialect(
-					    con, publication_query, publication_columns, target_dialect, openivm::TimeTravelPins());
+					publication_source_query =
+					    RenderStoredViewQueryForDialect(con, publication_query, publication_columns, target_dialect,
+					                                    openivm::TimeTravelPins(), creation_search_path);
 				}
 			}
 
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, {}, "", target_dialect, "", "", delta_metadata_tables,
-			    publication_consumers_absent, direct_native_refresh, row_identity);
+			    publication_consumers_absent, private_native_refresh, row_identity);
 		}
 	}
 	auto publish_shared_full_refresh = [&](string refresh_sql) {
@@ -1023,10 +1030,11 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		// the visible bag before and after the shared table is updated.
 		auto previous = SqlUtils::QuoteIdentifier("openivm_publish_previous_" + view_name);
 		auto snapshot = "CREATE TEMP TABLE " + previous + " AS SELECT * FROM " + data_table + ";\n";
-		auto publish = BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types,
-		                                   false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
-		                                   delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
-		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
+		auto publish =
+		    BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types, false,
+		                        delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "", delta_metadata_tables, false,
+		                        private_native_refresh, row_identity, previous);
+		return snapshot + refresh_sql + publish + (private_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
 		if (!duckdb_target && ContainsDuckDBOnlySyntax(refresh_sql, target_dialect)) {
@@ -1239,7 +1247,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		auto aux_rebuild = rebuild_aux_state(source_sql);
 		if (target_dialect == SqlDialect::SPARK || (!view_time_travel_pins.Empty() && !duckdb_target)) {
 			source_sql = RenderStoredViewQueryForDialect(
-			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins,
+			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins, creation_search_path,
 			    /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
 		}
 		string ducklake_checkpoints;
@@ -1345,9 +1353,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			local_delta_activity = BuildDeltaActivityResult(metadata, con, target, delta_table_names);
 		}
 		con.BeginTransaction();
-		auto cost_estimate =
-		    EstimateViewRefreshCost(planning_context, view_query_sql, view_name,
-		                            refresh_delta_activity ? *refresh_delta_activity : local_delta_activity);
+		auto cost_estimate = EstimateViewRefreshCost(
+		    planning_context, view_query_sql, view_name,
+		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, creation_search_path);
 		con.Rollback();
 		if (out_adaptive_estimate) {
 			*out_adaptive_estimate = cost_estimate;
@@ -1482,6 +1490,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		// Legacy metadata sanitized the bound names before CTAS deduplicated the physical names.
 		vector<string> prepared;
 		con.context->RunFunctionInTransaction([&]() {
+			ScopedViewSearchPath binding_path(*con.context, creation_search_path);
 			Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
 			parser.ParseQuery(view_query_sql);
 			Planner planner(*con.context);
@@ -1559,7 +1568,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && !has_minmax &&
 	    ScalarAggregateNeedsOutputBindings(column_names, derived_output_info)) {
 		auto columns = SqlUtils::WithoutMultiplicity(column_names);
-		derived_output_info = BindStoredScalarOutputs(con, view_query_sql, columns, default_db);
+		{
+			ScopedViewSearchPath binding_path(*con.context, creation_search_path);
+			derived_output_info = BindStoredScalarOutputs(con, view_query_sql, columns, default_db);
+		}
 		if (!derived_output_info.complete || ScalarAggregateNeedsOutputBindings(columns, derived_output_info)) {
 			throw BinderException("Could not resolve legacy scalar aggregate outputs for '%s'", view_name);
 		}
@@ -1579,7 +1591,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		render_derived_output = [&](const string &expression_sql, const unordered_map<string, string> &replacements) {
 			return RenderStoredExpressionForDialect(con, expression_sql, data_table,
 			                                        SqlUtils::WithoutMultiplicity(column_names), target_dialect,
-			                                        replacements);
+			                                        replacements, creation_search_path);
 		};
 	}
 	unordered_map<string, string> derived_output_expressions;
@@ -1649,12 +1661,14 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	};
 	auto render_spark_group_query = [&](const string &query, const vector<string> &names) {
 		return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
+		                                       creation_search_path,
 		                                       /*infer_spark_case_null_type=*/true);
 	};
 	auto render_spark_guarded_query = [&](const string &query, const vector<string> &names,
 	                                      const vector<GroupRecomputeScanGuard> &guards) {
 		return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
-		                                       /*infer_spark_case_null_type=*/true, "", SqlDialect::DUCKDB, guards);
+		                                       creation_search_path, /*infer_spark_case_null_type=*/true, "",
+		                                       SqlDialect::DUCKDB, guards);
 	};
 	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
 	                                  bool indexed = false) {
@@ -1708,7 +1722,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	if (!duckdb_target) {
 		render_repair_query = [&](const string &query, const string &scan_guard) {
 			return RenderStoredViewQueryForDialect(con, query, SqlUtils::WithoutMultiplicity(column_names),
-			                                       target_dialect, view_time_travel_pins,
+			                                       target_dialect, view_time_travel_pins, creation_search_path,
 			                                       /*infer_spark_case_null_type=*/false, scan_guard);
 		};
 	}
@@ -2123,14 +2137,15 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				input_relation = "(" + aux_meta.selected_input_sql + ")";
 				if (!duckdb_target) {
 					aux_meta.selected_input_sql = RenderStoredViewQueryForDialect(
-					    con, aux_meta.selected_input_sql, aux_meta.selected_input_columns, target_dialect, {});
+					    con, aux_meta.selected_input_sql, aux_meta.selected_input_columns, target_dialect, {},
+					    creation_search_path);
 				}
 			}
 			std::function<string(const string &)> render_input_expression;
 			if (!duckdb_target) {
 				render_input_expression = [&](const string &expression) {
 					return RenderStoredExpressionForDialect(con, expression, input_relation, *input_columns,
-					                                        target_dialect, {});
+					                                        target_dialect, {}, creation_search_path);
 				};
 			}
 			upsert_query = CompileDistinctIncremental(view_name, aux_meta, source_input.delta_sql,
@@ -2343,7 +2358,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		if (target_dialect == SqlDialect::SPARK) {
 			full_recompute_query =
 			    RenderStoredViewQueryForDialect(con, full_recompute_query, SqlUtils::WithoutMultiplicity(column_names),
-			                                    target_dialect, view_time_travel_pins);
+			                                    target_dialect, view_time_travel_pins, creation_search_path);
 		}
 		// Invariant: like the non-cascade recompute path in BuildRecomputeQuery, this path passes the
 		// data table's unique keys so the recompute upserts instead of deleting and re-inserting them.
@@ -2825,7 +2840,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, scope_columns, "", target_dialect, appended_projection_rows,
 			    retained_publication_scope.rows, delta_metadata_tables, publication_consumers_absent,
-			    direct_native_refresh, row_identity);
+			    private_native_refresh, row_identity);
 		}
 		publication_sql += retained_publication_scope.cleanup_sql;
 	}
