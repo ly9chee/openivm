@@ -222,3 +222,31 @@ SELECT (SELECT count(*) FROM (FROM pk_sub EXCEPT ALL FROM pk_q)),
        (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_sub));
 ----
 0	0
+
+# A projected comparison against MAX(g) must also retract the previous winner.
+statement ok
+CREATE TABLE pk_facts AS SELECT range AS id, range % 3 AS g FROM range(10);
+CREATE TABLE pk_reached AS SELECT 4::BIGINT AS id UNION ALL SELECT 6;
+
+statement ok
+CREATE MACRO pk_latest(r) AS TABLE
+  SELECT a.id, a.g FROM pk_facts a
+  JOIN (SELECT id, max(g) k FROM pk_facts WHERE id IN (FROM query_table(r)) GROUP BY id) l
+    ON a.id = l.id AND a.g = l.k;
+
+statement ok
+CREATE MATERIALIZED VIEW pk_latest_mv AS SELECT id, g FROM pk_latest('pk_reached');
+
+statement ok
+INSERT INTO pk_reached VALUES (7);
+DELETE FROM pk_reached WHERE id = 4;
+UPDATE pk_facts SET g = 7 WHERE id = 6;
+
+statement ok
+PRAGMA refresh('pk_latest_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM pk_latest_mv EXCEPT ALL FROM pk_latest('pk_reached'))),
+       (SELECT count(*) FROM (FROM pk_latest('pk_reached') EXCEPT ALL FROM pk_latest_mv));
+----
+0	0
