@@ -5,6 +5,9 @@
 require openivm
 
 statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
 CREATE TABLE pk_b (id BIGINT, name VARCHAR);
 
 statement ok
@@ -154,5 +157,68 @@ SELECT * FROM pk_star ORDER BY 1;
 query II
 SELECT (SELECT count(*) FROM (FROM pk_renamed EXCEPT ALL FROM pk_q)),
        (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_renamed));
+----
+0	0
+
+# Bring every view up to date first, so the next refresh sees only the base-side change.
+foreach view pk_top pk_cols pk_sub
+
+statement ok
+PRAGMA refresh('{view}');
+
+endloop
+
+# Only the base side changes, so the aggregate subquery is read as-is and the refresh finds the affected
+# keys from pk_b's delta without recomputing the view.
+statement ok
+INSERT INTO pk_b VALUES (5, 'e'), (1, 'a2');
+
+statement ok
+DELETE FROM pk_b WHERE id = 4;
+
+foreach view pk_top pk_star pk_cols pk_renamed pk_sub
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')),
+       bool_or(contains(s.sql, 'openivm_delta_pk_b'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.view_sql_name = '{view}' AND p.operation = 'refresh'
+  AND p.version = (SELECT max(version) FROM openivm_compiled_programs
+                   WHERE view_sql_name = '{view}' AND operation = 'refresh');
+----
+false	true
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM (FROM pk_star EXCEPT ALL FROM pk_q)),
+       (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_star));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM pk_top EXCEPT ALL FROM pk_q)),
+       (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_top));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM pk_cols EXCEPT ALL FROM pk_q)),
+       (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_cols));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM pk_renamed EXCEPT ALL FROM pk_q)),
+       (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_renamed));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM pk_sub EXCEPT ALL FROM pk_q)),
+       (SELECT count(*) FROM (FROM pk_q EXCEPT ALL FROM pk_sub));
 ----
 0	0
