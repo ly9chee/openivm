@@ -1155,7 +1155,8 @@ lateral_window_1 AS (
 			PARTITION BY le.warehouse_id, le.district_id, le.customer_id
 			ORDER BY le.line_slot DESC, le.order_id ASC, le.item_id ASC
 		) AS lateral_rank,
-		SUM(le.slot_amount) OVER (
+		-- Sum at the product scale of amount and quantity so equal totals tie in DENSE_RANK.
+		SUM(CAST(le.slot_amount AS DECIMAL(18, 4))) OVER (
 			PARTITION BY le.warehouse_id, le.district_id, le.customer_id
 		) AS lateral_customer_amount
 	FROM lateral_expanded le
