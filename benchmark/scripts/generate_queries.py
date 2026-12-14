@@ -1342,7 +1342,7 @@ def filler_queries() -> list[str]:
         # ARRAY / LIST operations
         "SELECT C_W_ID, LIST(C_ID ORDER BY C_D_ID, C_ID) AS all_ids, COUNT(*) AS n FROM CUSTOMER GROUP BY C_W_ID;",
         "SELECT OL_O_ID, OL_W_ID, LIST(OL_I_ID ORDER BY OL_NUMBER) AS item_sequence, SUM(OL_AMOUNT) AS tot FROM ORDER_LINE GROUP BY OL_O_ID, OL_W_ID;",
-        "SELECT S_W_ID, LIST(S_I_ID ORDER BY S_QUANTITY DESC) FILTER (WHERE S_QUANTITY > 50) AS well_stocked FROM STOCK GROUP BY S_W_ID;",
+        "SELECT S_W_ID, LIST(S_I_ID ORDER BY S_QUANTITY DESC, S_I_ID) FILTER (WHERE S_QUANTITY > 50) AS well_stocked FROM STOCK GROUP BY S_W_ID;",
         # Multi-key joins with complex predicates
         "SELECT w.W_ID, d.D_ID, COUNT(DISTINCT c.C_ID) AS cust, COUNT(DISTINCT o.O_ID) AS ord FROM WAREHOUSE w JOIN DISTRICT d ON w.W_ID = d.D_W_ID LEFT JOIN CUSTOMER c ON d.D_W_ID = c.C_W_ID AND d.D_ID = c.C_D_ID LEFT JOIN OORDER o ON o.O_W_ID = d.D_W_ID AND o.O_D_ID = d.D_ID AND o.O_C_ID = c.C_ID GROUP BY w.W_ID, d.D_ID;",
         # EXCEPT/INTERSECT in nested queries
