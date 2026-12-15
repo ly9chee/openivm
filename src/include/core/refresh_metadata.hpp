@@ -233,6 +233,9 @@ public:
 	Value GetDefaultCollation(const string &view_name);
 	// The collation a refresh plans and runs under: the creation collation, else (older views) the caller's.
 	Value GetRefreshCollation(const string &view_name, ClientContext &caller);
+	// The TimeZone the view was created under, which its refreshes plan and run under; NULL for a view created
+	// before it was recorded, which refreshes under the caller's TimeZone.
+	Value GetCreationTimeZone(const string &view_name);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations and replay.

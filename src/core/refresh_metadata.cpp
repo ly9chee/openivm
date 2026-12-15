@@ -1372,6 +1372,10 @@ Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 	return collation;
 }
 
+Value RefreshMetadata::GetCreationTimeZone(const string &view_name) {
+	return ReadViewValue(view_name, "creation_timezone", true);
+}
+
 Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {
 	auto collation = GetDefaultCollation(view_name);
 	if (!collation.IsNull()) {

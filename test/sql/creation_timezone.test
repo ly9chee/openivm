@@ -1,0 +1,268 @@
+# name: test/sql/creation_timezone.test
+# description: a view keeps the TimeZone it was created with, so TimeZone-dependent casts stay incremental
+# group: [sql]
+
+require openivm
+
+require icu
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+statement ok
+CREATE TABLE acct(account_id INT, eff TIMESTAMPTZ, ende TIMESTAMPTZ);
+
+statement ok
+CREATE TABLE tx(account_id INT, ts TIMESTAMP, amt INT);
+
+# 02:00 local is inside the window in Los Angeles (10:00 UTC) and outside it in Tokyo (17:00 UTC the day before).
+statement ok
+INSERT INTO acct VALUES (1, '2024-01-01 00:00:00+00', '2024-01-01 12:00:00+00'), (2, '2024-01-01 00:00:00+00', '2024-01-02 00:00:00+00');
+
+statement ok
+INSERT INTO tx VALUES (1, '2024-01-01 02:00:00', 10), (2, '2024-01-01 12:00:00', 20);
+
+# The join compares TIMESTAMP with TIMESTAMPTZ through an implicit cast that reads the TimeZone.
+statement ok
+CREATE MATERIALIZED VIEW mv_mixed AS SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND t.ts BETWEEN a.eff AND a.ende;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_local_tz AS SELECT account_id, ts::TIMESTAMPTZ AS ts_tz FROM tx;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_literal_tz AS SELECT account_id, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM tx;
+
+query TIT
+SELECT view_sql_name, type, creation_timezone FROM openivm_views
+WHERE view_sql_name IN ('mv_mixed', 'mv_local_tz', 'mv_literal_tz') ORDER BY 1;
+----
+mv_literal_tz	2	America/Los_Angeles
+mv_local_tz	2	America/Los_Angeles
+mv_mixed	2	America/Los_Angeles
+
+# Each definition with its casts spelled in the creation TimeZone, so the result does not depend on the session.
+statement ok
+CREATE VIEW mixed_expected AS SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND timezone('America/Los_Angeles', t.ts) BETWEEN a.eff AND a.ende;
+
+statement ok
+CREATE VIEW local_tz_expected AS SELECT account_id, timezone('America/Los_Angeles', ts) AS ts_tz FROM tx;
+
+statement ok
+CREATE VIEW literal_tz_expected AS SELECT account_id, TIMESTAMPTZ '2024-01-15 12:00:00-08' AS observed_at FROM tx;
+
+# Inserts and deletes refreshed from the creation TimeZone.
+statement ok
+INSERT INTO tx VALUES (1, '2024-01-01 03:00:00', 30), (2, '2024-01-01 15:00:00', 40), (1, '2024-01-01 20:00:00', 50);
+
+statement ok
+DELETE FROM tx WHERE amt = 20;
+
+statement ok
+PRAGMA refresh('mv_mixed');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_mixed EXCEPT ALL SELECT * FROM mixed_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM mixed_expected EXCEPT ALL SELECT * FROM mv_mixed);
+----
+0
+
+query II
+SELECT account_id, amt FROM mv_mixed ORDER BY ALL;
+----
+1	10
+1	30
+2	40
+
+# A refresh from another TimeZone maintains the view as if it ran in the creation TimeZone.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+INSERT INTO tx VALUES (1, '2024-01-01 01:00:00', 60), (2, '2024-01-01 23:00:00', 70);
+
+statement ok
+DELETE FROM tx WHERE amt = 30;
+
+statement ok
+PRAGMA refresh('mv_mixed');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_mixed EXCEPT ALL SELECT * FROM mixed_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM mixed_expected EXCEPT ALL SELECT * FROM mv_mixed);
+----
+0
+
+statement ok
+PRAGMA refresh('mv_local_tz');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_local_tz EXCEPT ALL SELECT * FROM local_tz_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM local_tz_expected EXCEPT ALL SELECT * FROM mv_local_tz);
+----
+0
+
+statement ok
+PRAGMA refresh('mv_literal_tz');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_literal_tz EXCEPT ALL SELECT * FROM literal_tz_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM literal_tz_expected EXCEPT ALL SELECT * FROM mv_literal_tz);
+----
+0
+
+# The refresh restored the session's own TimeZone.
+query T
+SELECT current_setting('TimeZone');
+----
+Asia/Tokyo
+
+# The same as recomputing the plain definition in the creation TimeZone, and not in the refreshing one.
+query I
+SELECT count(*) FROM (SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND t.ts BETWEEN a.eff AND a.ende EXCEPT ALL SELECT * FROM mv_mixed);
+----
+2
+
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+query I
+SELECT count(*) FROM ((SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND t.ts BETWEEN a.eff AND a.ende EXCEPT ALL SELECT * FROM mv_mixed)
+    UNION ALL (SELECT * FROM mv_mixed EXCEPT ALL SELECT t.account_id, t.amt FROM tx t JOIN acct a
+    ON t.account_id = a.account_id AND t.ts BETWEEN a.eff AND a.ende));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT account_id, ts::TIMESTAMPTZ FROM tx EXCEPT ALL SELECT * FROM mv_local_tz)
+    UNION ALL (SELECT * FROM mv_local_tz EXCEPT ALL SELECT account_id, ts::TIMESTAMPTZ FROM tx));
+----
+0
+
+# A refresh inside an explicit transaction runs the program in the caller's connection under the view's TimeZone.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO tx VALUES (1, '2024-01-01 04:00:00', 80), (2, '2024-01-01 22:00:00', 90);
+
+statement ok
+PRAGMA refresh('mv_mixed');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_mixed EXCEPT ALL SELECT * FROM mixed_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM mixed_expected EXCEPT ALL SELECT * FROM mv_mixed);
+----
+0
+
+query T
+SELECT current_setting('TimeZone');
+----
+Asia/Tokyo
+
+statement ok
+PRAGMA refresh('mv_local_tz');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_local_tz EXCEPT ALL SELECT * FROM local_tz_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM local_tz_expected EXCEPT ALL SELECT * FROM mv_local_tz);
+----
+0
+
+statement ok
+COMMIT;
+
+query II
+SELECT account_id, amt FROM mv_mixed ORDER BY ALL;
+----
+1	10
+1	60
+1	80
+2	40
+
+# Genuinely volatile values still fall back to full refresh.
+statement ok
+CREATE MATERIALIZED VIEW mv_now AS SELECT account_id, amt FROM tx WHERE ts <= now();
+
+statement ok
+CREATE MATERIALIZED VIEW mv_random AS SELECT account_id, ts::TIMESTAMPTZ AS ts_tz FROM tx WHERE random() >= 0;
+
+query TIT
+SELECT view_sql_name, type, full_refresh_reason FROM openivm_views
+WHERE view_sql_name IN ('mv_now', 'mv_random') ORDER BY 1;
+----
+mv_now	3	non-deterministic expression (CAST(ts AS TIMESTAMP WITH TIME ZONE) <= now())
+mv_random	3	non-deterministic expression (random() >= CAST(0 AS DOUBLE))
+
+# A full refresh also runs under the creation TimeZone.
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+statement ok
+INSERT INTO tx VALUES (3, '2024-01-01 05:00:00', 100);
+
+statement ok
+PRAGMA refresh('mv_random');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_random EXCEPT ALL SELECT account_id, timezone('Asia/Tokyo', ts) FROM tx);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT account_id, timezone('Asia/Tokyo', ts) FROM tx EXCEPT ALL SELECT * FROM mv_random);
+----
+0
+
+# A view created before OpenIVM recorded the TimeZone refreshes under the caller's, as before.
+statement ok
+UPDATE openivm_views SET creation_timezone = NULL WHERE view_sql_name = 'mv_random';
+
+statement ok
+PRAGMA refresh('mv_random');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_random EXCEPT ALL SELECT account_id, timezone('America/Los_Angeles', ts) FROM tx);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT account_id, timezone('America/Los_Angeles', ts) FROM tx EXCEPT ALL SELECT * FROM mv_random);
+----
+0
+
+statement ok
+SET TimeZone = 'UTC';

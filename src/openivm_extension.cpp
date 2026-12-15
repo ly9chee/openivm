@@ -330,7 +330,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	{
 		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
 		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
-		                                  "default_collation and back",
+		                                  "default_collation and TimeZone and back",
 		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
 		                                  /*is_debug_p=*/true, /*is_deprecated_p=*/false);
 		refresh_collation.supports_global = false;

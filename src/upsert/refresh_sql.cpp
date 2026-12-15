@@ -808,11 +808,15 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	if (owned_connection) {
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
-	// Plan (and run repair or probe queries) under the view's collation; a caller's planning context is restored.
+	// Plan (and run repair or probe queries) under the view's collation and TimeZone; a caller's planning context
+	// is restored.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
+	auto creation_timezone = metadata.GetCreationTimeZone(view_name);
+	ScopedTimeZone planning_timezone(planning_context, creation_timezone);
 	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
+	ScopedTimeZone metadata_timezone(*con.context, owned_connection ? Value() : creation_timezone);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();

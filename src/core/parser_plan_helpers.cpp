@@ -1478,7 +1478,7 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 		                       input->Cast<LogicalCTERef>().cte_index == internal_delim_cte;
 	}
 	if (!internal_delim_dedup) {
-		AnalyzePlanOperator(*op, analysis);
+		AnalyzePlanOperator(*op, analysis, facts.pinned_timezone);
 	}
 	auto *logical_join = dynamic_cast<LogicalJoin *>(op);
 	if (logical_join && (logical_join->join_type == JoinType::LEFT || logical_join->join_type == JoinType::RIGHT ||
@@ -2814,9 +2814,10 @@ bool IsRedundantDistinctOverGroupKeys(LogicalOperator &node) {
 	return true;
 }
 
-CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog) {
+CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog, bool pinned_timezone) {
 	CreateMVPlanFacts facts;
 	facts.root = plan;
+	facts.pinned_timezone = pinned_timezone;
 	auto spine = ViewOutputSpine(plan, /*include_distinct=*/true);
 	facts.output_projection = spine.projections.empty() ? nullptr : spine.projections.front();
 	LogicalOperator *top = plan;

@@ -270,6 +270,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
+	// Refreshes plan and run under the recorded TimeZone, so classification may treat casts that read it as stable.
+	const auto creation_timezone = SqlUtils::GetStringSetting(context, "TimeZone");
+	const bool pinned_timezone = !creation_timezone.empty();
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto statement = dynamic_cast<SQLStatement *>(parse_data_ref.statement.get());
 
@@ -649,7 +652,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
-		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
+		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog, pinned_timezone);
 		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
 		fallback_output_types = select_planner.types;
 		if (target_is_ducklake || !top_k_order_suffix.empty() ||
@@ -693,7 +696,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// serializer, which can turn a wide query into a deep chain of generated CTEs.
 		const bool unsupported_plan =
 		    !post_rewrite_facts.analysis.incremental_compatible &&
-		    !BuildCreateMVPlanFacts(plan.get(), current_catalog).analysis.incremental_compatible;
+		    !BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone).analysis.incremental_compatible;
 		const bool keep_original_sql =
 		    has_query_dependent_binding || unsupported_plan || projected_exists_exceeds_join_limit;
 		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
@@ -805,7 +808,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		string analysis_suffix, analysis_order;
 		StripPublicationModifiers(context, analysis_query, analysis_names, analysis_suffix, analysis_order);
 	}
-	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog);
+	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone);
 	if (has_query_dependent_binding) {
 		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");
@@ -1772,7 +1775,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				sources.insert(SqlUtils::FullName(source.catalog_name, source.schema_name, source.table_name));
 			}
 		}
-		full_refresh_plan = FullRefreshPlanSignature(context, view_query, sources);
+		full_refresh_plan = FullRefreshPlanSignature(context, view_query, sources, pinned_timezone);
 	}
 	// Source metadata can be populated in an earlier transaction of the CREATE program.
 	auto full_refresh_plan_sql = full_refresh_plan.empty()
@@ -1790,7 +1793,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan, full_refresh_reason, creation_search_path) "
+	    "full_refresh_plan, full_refresh_reason, creation_search_path, creation_timezone) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1808,7 +1811,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
-	    ", " + creation_search_path.ToSQLString() + ")";
+	    ", " + creation_search_path.ToSQLString() + ", " + optional_text(creation_timezone) + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);

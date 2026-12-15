@@ -335,6 +335,31 @@ private:
 	SessionCollation previous;
 };
 
+// A context's own TimeZone: a session value, or NULL (it then follows the database default). Without ICU there is
+// no TimeZone setting to capture or restore.
+struct SessionTimeZone {
+	optional_idx setting_index;
+	Value value;
+	static SessionTimeZone Capture(ClientContext &context);
+	void Restore(ClientContext &context) const;
+};
+
+// Pins a view's creation `time_zone` at session scope, like ScopedDefaultCollation. NULL (a view created before
+// its TimeZone was recorded) pins nothing, so the context keeps its own TimeZone.
+class ScopedTimeZone {
+public:
+	ScopedTimeZone(ClientContext &context, const Value &time_zone);
+	~ScopedTimeZone();
+	ScopedTimeZone(const ScopedTimeZone &) = delete;
+	ScopedTimeZone &operator=(const ScopedTimeZone &) = delete;
+
+private:
+	ClientContext &context;
+	bool applied = false;
+	Value time_zone;
+	SessionTimeZone previous;
+};
+
 } // namespace duckdb
 
 #endif // SQL_UTILS_HPP

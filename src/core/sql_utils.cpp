@@ -504,6 +504,57 @@ ScopedDefaultCollation::~ScopedDefaultCollation() {
 	}
 }
 
+static constexpr const char *TIME_ZONE_SETTING = "TimeZone";
+
+SessionTimeZone SessionTimeZone::Capture(ClientContext &context) {
+	SessionTimeZone result;
+	ExtensionOption option;
+	if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(TIME_ZONE_SETTING), option)) {
+		return result;
+	}
+	result.setting_index = option.setting_index;
+	if (result.setting_index.IsValid() && context.config.user_settings.IsSet(result.setting_index.GetIndex())) {
+		context.TryGetCurrentSetting(Identifier(TIME_ZONE_SETTING), result.value);
+	}
+	return result;
+}
+
+void SessionTimeZone::Restore(ClientContext &context) const {
+	if (!setting_index.IsValid()) {
+		return;
+	}
+	auto &settings = context.config.user_settings;
+	if (value.IsNull()) {
+		settings.ClearSetting(setting_index.GetIndex());
+	} else {
+		settings.SetUserSetting(setting_index.GetIndex(), value);
+	}
+}
+
+ScopedTimeZone::ScopedTimeZone(ClientContext &context, const Value &time_zone_p) : context(context) {
+	if (time_zone_p.IsNull()) {
+		return;
+	}
+	previous = SessionTimeZone::Capture(context);
+	if (!previous.setting_index.IsValid() ||
+	    (!previous.value.IsNull() && previous.value.ToString() == time_zone_p.ToString())) {
+		return;
+	}
+	time_zone = time_zone_p;
+	context.config.user_settings.SetUserSetting(previous.setting_index.GetIndex(), time_zone);
+	applied = true;
+	OPENIVM_DEBUG_PRINT("[TIMEZONE] Using TimeZone '%s' instead of '%s'\n", time_zone.ToString().c_str(),
+	                    previous.value.ToString().c_str());
+}
+
+ScopedTimeZone::~ScopedTimeZone() {
+	Value current;
+	if (applied && context.TryGetCurrentSetting(Identifier(TIME_ZONE_SETTING), current) &&
+	    current.ToString() == time_zone.ToString()) {
+		previous.Restore(context);
+	}
+}
+
 // A `BaseTableRef` whose unqualified name matches a CTE visible at that point is a reference to
 // the CTE, not a scan of a same-named relation, so it must never be treated as an unpinned scan.
 struct SourceRefVisitor {

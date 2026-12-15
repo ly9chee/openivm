@@ -79,6 +79,8 @@ struct CreateMVPlanFacts {
 	vector<LogicalOperator *> plan_nodes_post_order;
 	unordered_map<const LogicalOperator *, PlanPosition> positions;
 	idx_t max_table_index = 0;
+	// The view refreshes under its recorded TimeZone, so casts that only read TimeZone are stable.
+	bool pinned_timezone = false;
 	PlanAnalysis analysis;
 	unordered_map<string, SourceTableInfo> source_table_info;
 	case_insensitive_map_t<idx_t> source_name_counts;
@@ -158,7 +160,8 @@ PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, uni
 string QualifyCreateSourceTable(ClientContext &context, const string &table_name, const CreateMVPlanFacts &facts,
                                 const string &current_catalog, const string &current_schema, const string &default_db,
                                 const string &default_schema);
-CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog);
+CreateMVPlanFacts BuildCreateMVPlanFacts(LogicalOperator *plan, const string &current_catalog,
+                                         bool pinned_timezone = false);
 bool ResolvesToOutputBinding(TableIndex table_index, ProjectionIndex column_index, TableIndex group_index,
                              size_t group_count, const CreateMVPlanFacts &facts, bool through_casts, int depth = 0);
 bool ProducesAtMostOneRow(LogicalOperator &node);
