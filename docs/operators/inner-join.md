@@ -88,9 +88,10 @@ The join result is a projection, so the upsert uses [counting-based consolidatio
 
 ## Regular-table N-term compilation
 
-When OpenIVM compiles refresh SQL for an external engine, eligible regular-table joins
-use an N-term telescoping rule. For a join over N leaves, the compiler emits at most N
-terms instead of 2^N − 1:
+Eligible regular-table joins use an N-term telescoping rule, both when OpenIVM compiles
+refresh SQL for an external engine and when an in-process refresh finds three or more
+changed join inputs. For a join over N leaves, the compiler emits at most N terms instead
+of 2^N − 1:
 
 ```
 Term 0: delta(T0)   join T1_old      join T2_old      join ... join T(N-1)_old
@@ -109,21 +110,28 @@ T_old = T_current + (-delta(T))
 
 An external engine adapter can replace this canonical expression with a native old-state
 scan or another equivalent implementation. Leaves marked `UNCHANGED` in compile facts do
-not receive a delta term and do not require old-state reconstruction.
+not receive a delta term and do not require old-state reconstruction. An in-process refresh
+treats every leaf with no pending delta rows the same way.
 
 The regular N-term path applies only when all of these conditions hold:
 
-- OpenIVM is compiling SQL for an external engine (`compile_only`).
+- OpenIVM is compiling SQL for an external engine (`compile_only`), or an in-process refresh
+  has at least three join leaves with pending delta rows. Inclusion-exclusion builds one term
+  per non-empty subset of the changed leaves, so three changed leaves cost 7 terms against 3
+  and six cost 63 against 6, and every term scans the other inputs. With one or two changed
+  leaves the in-process refresh keeps inclusion-exclusion and its FK and key-domain pruning.
 - The materialized view is a `SIMPLE_PROJECTION`.
 - The join tree contains only inner joins, cross joins, or arbitrary inner predicates — or,
   with `openivm_regular_nterm_left` (default `true`), only inner and LEFT joins. For LEFT joins
   each term demotes only the LEFT JOIN whose right subtree holds that term's delta leaf, and the
   [left join](left-join.md) partial-recompute upsert fixes NULL-padded rows.
 - Every leaf is a supported table scan or transparent single-input projection.
-- For inner-only joins, FK-aware pruning would not remove inclusion-exclusion terms.
+- For inner-only joins compiled for an external engine, FK-aware pruning would not remove
+  inclusion-exclusion terms.
 
-OpenIVM keeps inclusion-exclusion for outer joins, aggregates, unsupported leaf shapes,
-normal in-process refreshes, and cases where FK pruning produces a smaller plan.
+OpenIVM keeps inclusion-exclusion for FULL outer joins, aggregates, unsupported leaf shapes,
+in-process refreshes with fewer than three changed leaves, and cases where FK pruning
+produces a smaller plan.
 
 Disable regular-table N-term compilation with:
 

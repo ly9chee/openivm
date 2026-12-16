@@ -64,7 +64,8 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 - Maximum **16 tables** in a single join (`openivm::MAX_JOIN_TABLES`). `CREATE MATERIALIZED VIEW` rejects a wider join when the view would be maintained by the per-input delta join (projection, scalar and grouped aggregate MERGE strategies); group-recompute, window-partition and full-refresh views are not limited.
 - `INNER JOIN`, `CROSS JOIN`, and arbitrary-predicate joins use the inclusion-exclusion
   delta rule by default. Eligible `SIMPLE_PROJECTION` refresh SQL compiled for external
-  engines uses the regular-table N-term rule instead, and joins whose leaves are all
+  engines, and in-process refreshes with three or more changed join inputs, use the
+  regular-table N-term rule instead, and joins whose leaves are all
   DuckLake scans use [N-term telescoping](ducklake.md#n-term-telescoping-join-rule). `CROSS JOIN` is treated as a join
   without a condition. See [Inner join](operators/inner-join.md#regular-table-n-term-compilation).
 - Partial-recompute strategies for `LEFT JOIN`, `RIGHT JOIN`, `FULL OUTER JOIN` are documented in the partial-recompute table above.

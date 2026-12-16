@@ -158,8 +158,16 @@ INSERT INTO transition_share_b VALUES (30, 3);
 statement ok
 INSERT INTO transition_share_c VALUES (300, 30);
 
+# All three inputs changed, so a native refresh would telescope. Keep inclusion-exclusion: its
+# transition guards are what this checks.
+statement ok
+SET openivm_regular_nterm=false;
+
 statement ok
 PRAGMA refresh('transition_share_mv');
+
+statement ok
+SET openivm_regular_nterm=true;
 
 query I
 SELECT len(regexp_extract_all(content, 'current_count'))

@@ -1,0 +1,414 @@
+# name: test/sql/native_join_regular_nterm.test
+# description: A native refresh telescopes a regular projection join when three or more inputs changed
+# group: [sql]
+
+# Inclusion-exclusion builds one term per non-empty subset of the changed inputs. With six changed
+# inputs that is 63 terms, each scanning the other inputs. The telescoping rule builds one term per
+# changed input.
+
+require openivm
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
+
+# ==========================================
+# LEFT JOIN star: a fact and five lookups, with a view over it.
+# ==========================================
+
+statement ok
+CREATE TABLE fact(id INTEGER, amount INTEGER, k1 INTEGER, k2 INTEGER, k3 INTEGER, k4 INTEGER, k5 INTEGER);
+
+statement ok
+CREATE TABLE d1(k INTEGER, v VARCHAR);
+
+statement ok
+CREATE TABLE d2(k INTEGER, v VARCHAR);
+
+statement ok
+CREATE TABLE d3(k INTEGER, v VARCHAR);
+
+statement ok
+CREATE TABLE d4(k INTEGER, v VARCHAR);
+
+statement ok
+CREATE TABLE d5(k INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO d1 VALUES (11, 'd1a'), (21, 'd1b');
+
+statement ok
+INSERT INTO d2 VALUES (12, 'd2a'), (22, 'd2b');
+
+statement ok
+INSERT INTO d3 VALUES (13, 'd3a'), (23, 'd3b');
+
+statement ok
+INSERT INTO d4 VALUES (14, 'd4a'), (24, 'd4b');
+
+statement ok
+INSERT INTO d5 VALUES (15, 'd5a'), (25, 'd5b'), (25, 'd5b_dup');
+
+# Row 2 has no d1 match yet. Row 6 has NULL keys.
+statement ok
+INSERT INTO fact VALUES
+    (1, 100, 11, 12, 13, 14, 15),
+    (2, 200, 91, 12, 13, 14, 15),
+    (3, 300, 21, 22, 23, 24, 25),
+    (4, 400, 11, 22, 13, 24, 15),
+    (4, 400, 11, 22, 13, 24, 15),
+    (6, 600, NULL, 12, NULL, 14, 25);
+
+# Two identical views: one refreshes with the telescoping rule, the other with inclusion-exclusion.
+statement ok
+CREATE MATERIALIZED VIEW star_nterm AS
+    SELECT f.id, f.amount, d1.v AS v1, d2.v AS v2, d3.v AS v3, d4.v AS v4, d5.v AS v5
+    FROM fact f
+    LEFT JOIN d1 ON f.k1 = d1.k
+    LEFT JOIN d2 ON f.k2 = d2.k
+    LEFT JOIN d3 ON f.k3 = d3.k
+    LEFT JOIN d4 ON f.k4 = d4.k
+    LEFT JOIN d5 ON f.k5 = d5.k;
+
+statement ok
+CREATE MATERIALIZED VIEW star_incex AS
+    SELECT f.id, f.amount, d1.v AS v1, d2.v AS v2, d3.v AS v3, d4.v AS v4, d5.v AS v5
+    FROM fact f
+    LEFT JOIN d1 ON f.k1 = d1.k
+    LEFT JOIN d2 ON f.k2 = d2.k
+    LEFT JOIN d3 ON f.k3 = d3.k
+    LEFT JOIN d4 ON f.k4 = d4.k
+    LEFT JOIN d5 ON f.k5 = d5.k;
+
+# A view over the telescoped view checks the changes it publishes downstream.
+statement ok
+CREATE MATERIALIZED VIEW star_totals AS
+    SELECT v1, count(*) AS n, sum(amount) AS total FROM star_nterm GROUP BY v1;
+
+statement ok
+CREATE VIEW star_expected AS
+    SELECT f.id, f.amount, d1.v AS v1, d2.v AS v2, d3.v AS v3, d4.v AS v4, d5.v AS v5
+    FROM fact f
+    LEFT JOIN d1 ON f.k1 = d1.k
+    LEFT JOIN d2 ON f.k2 = d2.k
+    LEFT JOIN d3 ON f.k3 = d3.k
+    LEFT JOIN d4 ON f.k4 = d4.k
+    LEFT JOIN d5 ON f.k5 = d5.k;
+
+# Batch 1 changes four inputs: the fact, a first match (d1), a lost match (d2) and an updated value (d3).
+statement ok
+INSERT INTO d1 VALUES (91, 'd1_late');
+
+statement ok
+DELETE FROM d2 WHERE k = 22;
+
+statement ok
+UPDATE d3 SET v = 'd3_upd' WHERE k = 13;
+
+statement ok
+UPDATE fact SET amount = amount + 5 WHERE id = 1;
+
+statement ok
+INSERT INTO fact VALUES (5, 500, 91, 22, 13, 14, 15);
+
+statement ok
+DELETE FROM fact WHERE id = 3;
+
+statement ok
+PRAGMA refresh('star_nterm');
+
+statement ok
+SET openivm_regular_nterm=false;
+
+statement ok
+PRAGMA refresh('star_incex');
+
+statement ok
+SET openivm_regular_nterm=true;
+
+statement ok
+PRAGMA refresh('star_totals');
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_nterm)) +
+       (SELECT count(*) FROM (SELECT * FROM star_nterm EXCEPT ALL SELECT * FROM star_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_incex)) +
+       (SELECT count(*) FROM (SELECT * FROM star_incex EXCEPT ALL SELECT * FROM star_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM ((SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1) EXCEPT ALL
+                              SELECT * FROM star_totals)) +
+       (SELECT count(*) FROM (SELECT * FROM star_totals EXCEPT ALL
+                              (SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1)));
+----
+0
+
+# Four changed inputs: 4 telescoping terms against 15 inclusion-exclusion terms, counted by their joins.
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f6e7465726d_.sql')) * 2 <
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f696e636578_.sql'));
+----
+true
+
+# Batch 2 changes all six inputs, with duplicates, NULL keys and a lookup that gains a second match.
+statement ok
+INSERT INTO fact VALUES (7, 700, 21, 12, 23, 24, 25), (7, 700, 21, 12, 23, 24, 25), (8, 800, NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+DELETE FROM fact WHERE id = 4 AND rowid = (SELECT min(rowid) FROM fact WHERE id = 4);
+
+statement ok
+UPDATE fact SET k1 = 11 WHERE id = 6;
+
+statement ok
+DELETE FROM d1 WHERE k = 21;
+
+statement ok
+INSERT INTO d2 VALUES (22, 'd2b_back'), (12, 'd2a_second');
+
+statement ok
+DELETE FROM d3 WHERE k = 13;
+
+statement ok
+INSERT INTO d3 VALUES (13, 'd3_new');
+
+statement ok
+UPDATE d4 SET k = 99 WHERE k = 24;
+
+statement ok
+DELETE FROM d5 WHERE v = 'd5b_dup';
+
+statement ok
+PRAGMA refresh('star_nterm');
+
+statement ok
+SET openivm_regular_nterm=false;
+
+statement ok
+PRAGMA refresh('star_incex');
+
+statement ok
+SET openivm_regular_nterm=true;
+
+statement ok
+PRAGMA refresh('star_totals');
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_nterm)) +
+       (SELECT count(*) FROM (SELECT * FROM star_nterm EXCEPT ALL SELECT * FROM star_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_incex)) +
+       (SELECT count(*) FROM (SELECT * FROM star_incex EXCEPT ALL SELECT * FROM star_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM ((SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1) EXCEPT ALL
+                              SELECT * FROM star_totals)) +
+       (SELECT count(*) FROM (SELECT * FROM star_totals EXCEPT ALL
+                              (SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1)));
+----
+0
+
+# Six changed inputs: 6 telescoping terms against 63 inclusion-exclusion terms, counted by their joins.
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f6e7465726d_.sql')) * 4 <
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f696e636578_.sql'));
+----
+true
+
+# Batch 3 changes two inputs. Below three changed inputs the refresh keeps inclusion-exclusion.
+statement ok
+INSERT INTO fact VALUES (9, 900, 11, 12, 13, 14, 15);
+
+statement ok
+UPDATE d5 SET v = 'd5a_upd' WHERE k = 15;
+
+statement ok
+PRAGMA refresh('star_nterm');
+
+statement ok
+PRAGMA refresh('star_incex');
+
+statement ok
+PRAGMA refresh('star_totals');
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_nterm)) +
+       (SELECT count(*) FROM (SELECT * FROM star_nterm EXCEPT ALL SELECT * FROM star_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_incex)) +
+       (SELECT count(*) FROM (SELECT * FROM star_incex EXCEPT ALL SELECT * FROM star_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM ((SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1) EXCEPT ALL
+                              SELECT * FROM star_totals)) +
+       (SELECT count(*) FROM (SELECT * FROM star_totals EXCEPT ALL
+                              (SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1)));
+----
+0
+
+# ==========================================
+# Inner join chain with a filter and an expression: all four inputs change.
+# ==========================================
+
+statement ok
+CREATE TABLE orders(o_id INTEGER, c_id INTEGER, p_id INTEGER, qty INTEGER);
+
+statement ok
+CREATE TABLE customers(c_id INTEGER, r_id INTEGER, name VARCHAR);
+
+statement ok
+CREATE TABLE regions(r_id INTEGER, region VARCHAR);
+
+statement ok
+CREATE TABLE products(p_id INTEGER, price INTEGER, active BOOLEAN);
+
+statement ok
+INSERT INTO regions VALUES (1, 'north'), (2, 'south');
+
+statement ok
+INSERT INTO customers VALUES (10, 1, 'ann'), (11, 2, 'bob'), (12, 2, 'cy');
+
+statement ok
+INSERT INTO products VALUES (100, 5, true), (101, 7, true), (102, 9, false);
+
+statement ok
+INSERT INTO orders VALUES (1, 10, 100, 2), (2, 11, 101, 1), (3, 12, 102, 4), (4, 10, 101, 3), (4, 10, 101, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW chain_nterm AS
+    SELECT o.o_id, c.name, r.region, o.qty * p.price AS value
+    FROM orders o
+    JOIN customers c ON o.c_id = c.c_id
+    JOIN regions r ON c.r_id = r.r_id
+    JOIN products p ON o.p_id = p.p_id
+    WHERE p.active;
+
+statement ok
+CREATE MATERIALIZED VIEW chain_incex AS
+    SELECT o.o_id, c.name, r.region, o.qty * p.price AS value
+    FROM orders o
+    JOIN customers c ON o.c_id = c.c_id
+    JOIN regions r ON c.r_id = r.r_id
+    JOIN products p ON o.p_id = p.p_id
+    WHERE p.active;
+
+statement ok
+CREATE VIEW chain_expected AS
+    SELECT o.o_id, c.name, r.region, o.qty * p.price AS value
+    FROM orders o
+    JOIN customers c ON o.c_id = c.c_id
+    JOIN regions r ON c.r_id = r.r_id
+    JOIN products p ON o.p_id = p.p_id
+    WHERE p.active;
+
+statement ok
+INSERT INTO orders VALUES (5, 13, 103, 6), (6, 11, 100, 1);
+
+statement ok
+DELETE FROM orders WHERE o_id = 4 AND rowid = (SELECT min(rowid) FROM orders WHERE o_id = 4);
+
+statement ok
+INSERT INTO customers VALUES (13, 3, 'dee');
+
+statement ok
+UPDATE customers SET r_id = 1 WHERE c_id = 11;
+
+statement ok
+INSERT INTO regions VALUES (3, 'west');
+
+statement ok
+UPDATE regions SET region = 'NORTH' WHERE r_id = 1;
+
+statement ok
+INSERT INTO products VALUES (103, 11, true);
+
+statement ok
+UPDATE products SET active = true WHERE p_id = 102;
+
+statement ok
+DELETE FROM products WHERE p_id = 100;
+
+statement ok
+PRAGMA refresh('chain_nterm');
+
+statement ok
+SET openivm_regular_nterm=false;
+
+statement ok
+PRAGMA refresh('chain_incex');
+
+statement ok
+SET openivm_regular_nterm=true;
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM chain_expected EXCEPT ALL SELECT * FROM chain_nterm)) +
+       (SELECT count(*) FROM (SELECT * FROM chain_nterm EXCEPT ALL SELECT * FROM chain_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM chain_expected EXCEPT ALL SELECT * FROM chain_incex)) +
+       (SELECT count(*) FROM (SELECT * FROM chain_incex EXCEPT ALL SELECT * FROM chain_expected));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM chain_nterm;
+----
+true
+
+# Four changed inputs: 4 telescoping terms against 15 inclusion-exclusion terms, counted by their joins.
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_636861696e5f6e7465726d_.sql')) * 2 <
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_636861696e5f696e636578_.sql'));
+----
+true
+
+# A second batch that only inserts into three inputs.
+statement ok
+INSERT INTO orders VALUES (7, 14, 104, 2);
+
+statement ok
+INSERT INTO customers VALUES (14, 3, 'eve');
+
+statement ok
+INSERT INTO products VALUES (104, 13, true);
+
+statement ok
+PRAGMA refresh('chain_nterm');
+
+statement ok
+SET openivm_regular_nterm=false;
+
+statement ok
+PRAGMA refresh('chain_incex');
+
+statement ok
+SET openivm_regular_nterm=true;
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM chain_expected EXCEPT ALL SELECT * FROM chain_nterm)) +
+       (SELECT count(*) FROM (SELECT * FROM chain_nterm EXCEPT ALL SELECT * FROM chain_expected));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM chain_expected EXCEPT ALL SELECT * FROM chain_incex)) +
+       (SELECT count(*) FROM (SELECT * FROM chain_incex EXCEPT ALL SELECT * FROM chain_expected));
+----
+0
