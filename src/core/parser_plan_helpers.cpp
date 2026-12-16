@@ -1363,6 +1363,22 @@ static string RenderPlanSQL(ClientContext &context, unique_ptr<LogicalOperator> 
 	return SqlUtils::StripTrailingSemicolon(AstToCteList(*ast, SqlDialect::DUCKDB)->ToQuery(true, columns));
 }
 
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query) {
+	if (!StringUtil::Contains(view_query, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) &&
+	    !StringUtil::Contains(view_query, openivm::NEGATIVE_SIGN_FUNCTION)) {
+		return view_query;
+	}
+	auto statement = SqlUtils::TryParseSelect(view_query);
+	if (!statement) {
+		throw InternalException("The stored view query is not a single SELECT");
+	}
+	Planner planner(context);
+	planner.CreatePlan(std::move(statement));
+	NeutralizeNestedZeroCounts(*planner.plan, IdentifiersToStrings(planner.names));
+	LowerNegativeSignWitness(context, *planner.plan, SqlDialect::SPARK);
+	return RenderPlanSQL(context, planner.plan, {});
+}
+
 // Compress paths as we go, including on long chains of join keys.
 static ColumnBinding FindBindingParent(column_binding_map_t<ColumnBinding> &parents, ColumnBinding key) {
 	parents.emplace(key, key);

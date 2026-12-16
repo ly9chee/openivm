@@ -2148,6 +2148,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		                  BuildSemiAntiDataRowsSQL(get_aux_state_target(meta.aux_table), meta));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
+		if (spark_schema_only) {
+			// The bridge runs this query on Spark, which has no openivm_neg_sign.
+			initial_query = SparkBridgeInitialLoadSQL(context, initial_query);
+		}
 		if (view_model.HasDistinctAux() &&
 		    (view_model.distinct_aux.representative_input || !view_model.distinct_aux.sign_columns.empty())) {
 			const auto &meta = view_model.distinct_aux;

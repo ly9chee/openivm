@@ -32,6 +32,9 @@ TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
 // openivm_neg_sign(DOUBLE) -> BOOLEAN, the sign bit (see openivm::NEGATIVE_SIGN_FUNCTION).
 ScalarFunction NegativeSignFunction();
+// The stored view query as the Spark bridge loads it into a new view: DuckDB text it translates and runs on Spark, so
+// its zero-sign state takes Spark's forms (as in a Spark refresh program; see LowerNegativeSignWitness).
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query);
 
 BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cast_type = nullptr);
 bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys);
