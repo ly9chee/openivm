@@ -623,12 +623,21 @@ def ducklake_lease_scenario(binary: Path, dsn: str, root: Path):
                 assert (
                     checker.value(bag_difference(view, "SELECT * FROM lake.main.before_refresh")) == "0"
                 ), f"{point}: a client past its lease deadline committed DuckLake data"
-            # The downstream view refreshes before the upstream recovery: it must match the
-            # committed upstream backing table exactly.
-            checker.run(f"PRAGMA refresh('{downstream}');\n")
+            # The upstream view publishes a pinned snapshot of its backing table, whose history may hold
+            # changes the pin does not publish. A downstream refresh before the upstream recovery is
+            # therefore skipped with a warning: the downstream view stays exactly at the upstream
+            # publication it last read, and never holds part of the interrupted refresh.
+            skipped = checker.run(f"PRAGMA refresh('{downstream}');\n")
+            assert "skipping refresh of 'main.event_big'" in skipped.stderr, f"{point}: {skipped.stderr}"
             assert (
-                checker.value(bag_difference(downstream, f"SELECT * FROM {view} WHERE s > 1000")) == "0"
-            ), f"{point}: the downstream view diverged from the committed upstream view"
+                checker.value(bag_difference(downstream, "SELECT * FROM lake.main.before_refresh WHERE s > 1000"))
+                == "0"
+            ), f"{point}: the downstream view left the upstream publication it last read"
+            if point in ("lease_lost_before_data", "lease_lost_mid_data"):
+                # No upstream data committed, so that publication is still the visible one.
+                assert (
+                    checker.value(bag_difference(downstream, f"SELECT * FROM {view} WHERE s > 1000")) == "0"
+                ), f"{point}: the downstream view diverged from the committed upstream view"
             # The takeover's lease has expired; the next client recovers by recomputing.
             checker.run(f"PRAGMA refresh('{view}');\nPRAGMA refresh('{downstream}');\n")
             assert checker.value(bag_difference(view, base)) == "0", f"{point}: recovery lost or doubled changes"
