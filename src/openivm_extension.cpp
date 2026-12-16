@@ -193,8 +193,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "snapshot instead of a second physical copy; false keeps the copy, which CREATE OR REPLACE of a view "
 	     "with dependent views requires",
 	     LogicalType::BOOLEAN, on},
-	    {"openivm_shared_native_publication", "share storage for unordered native projection materialized views",
-	     LogicalType::BOOLEAN, off},
+	    {"openivm_shared_native_publication",
+	     "publish new unordered native projection materialized views from their maintenance table instead of a "
+	     "second physical copy; false keeps the copy",
+	     LogicalType::BOOLEAN, on},
 	    {openivm::INTERNAL_SCHEMA_SETTING,
 	     "schema for OpenIVM internal maintenance tables within each data catalog; empty keeps them beside the "
 	     "materialized view and its sources",

@@ -2125,7 +2125,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	                                   IncrementalTableNames::IsInternalColumn)) &&
 	    (refresh_type == RefreshType::FULL_REFRESH ||
 	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
-	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !analysis.found_left_join &&
+	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true) && !analysis.found_left_join &&
 	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {

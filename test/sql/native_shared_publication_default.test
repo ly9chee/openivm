@@ -1,0 +1,524 @@
+# name: test/sql/native_shared_publication_default.test
+# description: Native projections share maintenance and publication storage by default
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/native_shared_publication_default.db
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE TABLE orders (id INTEGER, customer INTEGER, amount DOUBLE, note VARCHAR);
+
+statement ok
+CREATE TABLE customers (customer INTEGER, region VARCHAR);
+
+statement ok
+INSERT INTO orders VALUES (1,1,10,'a'), (2,1,10,'a'), (3,2,NULL,NULL), (4,NULL,'-0.0'::DOUBLE,'b'), (5,3,-5,'c');
+
+statement ok
+INSERT INTO customers VALUES (1,'north'), (2,'south'), (2,'south'), (NULL,'none');
+
+statement ok
+CREATE VIEW expected_parent AS SELECT customer, amount, note FROM orders WHERE amount IS NULL OR amount >= 0;
+
+statement ok
+CREATE VIEW expected_projection_child AS SELECT customer, amount * 2 AS doubled, signbit(amount) AS negative FROM expected_parent;
+
+statement ok
+CREATE VIEW expected_aggregate_child AS SELECT customer, COUNT(*) AS n, SUM(amount) AS total FROM expected_parent GROUP BY customer;
+
+statement ok
+CREATE VIEW expected_joined AS
+SELECT o.id, o.amount, c.region FROM orders o JOIN customers c ON o.customer = c.customer;
+
+statement ok
+CREATE VIEW expected_left_joined AS
+SELECT o.id, o.amount, c.region FROM orders o LEFT JOIN customers c ON o.customer = c.customer;
+
+statement ok
+CREATE MATERIALIZED VIEW parent AS SELECT customer, amount, note FROM orders WHERE amount IS NULL OR amount >= 0;
+
+statement ok
+CREATE MATERIALIZED VIEW projection_child AS SELECT customer, amount * 2 AS doubled, signbit(amount) AS negative FROM parent;
+
+statement ok
+CREATE MATERIALIZED VIEW aggregate_child AS SELECT customer, COUNT(*) AS n, SUM(amount) AS total FROM parent GROUP BY customer;
+
+statement ok
+CREATE MATERIALIZED VIEW joined AS
+SELECT o.id, o.amount, c.region FROM orders o JOIN customers c ON o.customer = c.customer;
+
+statement ok
+CREATE MATERIALIZED VIEW left_joined AS
+SELECT o.id, o.amount, c.region FROM orders o LEFT JOIN customers c ON o.customer = c.customer;
+
+# Projections without outer joins publish their maintenance table; aggregates and LEFT JOIN keep the copy.
+query TII
+SELECT v.view_sql_name,
+       (SELECT count(*) FROM duckdb_views() WHERE view_name = 'openivm_data_' || v.view_name) AS shared,
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data_' || v.view_name) AS copied
+FROM openivm_views v ORDER BY v.view_sql_name;
+----
+aggregate_child	0	1
+joined	1	0
+left_joined	0	1
+parent	1	0
+projection_child	1	0
+
+foreach view parent projection_child aggregate_child joined left_joined
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# Inserts, updates and deletes, including duplicates, NULLs and rows entering or leaving the filter.
+statement ok
+INSERT INTO orders VALUES (6,1,10,'a'), (7,2,7,NULL), (8,NULL,NULL,NULL), (9,4,1,'d');
+
+statement ok
+UPDATE orders SET amount = 11 WHERE id = 1;
+
+statement ok
+UPDATE orders SET amount = 5 WHERE id = 5;
+
+statement ok
+UPDATE orders SET amount = -1 WHERE id = 9;
+
+statement ok
+DELETE FROM orders WHERE id = 2;
+
+statement ok
+INSERT INTO customers VALUES (3,'east'), (1,'north');
+
+statement ok
+DELETE FROM customers WHERE region = 'none';
+
+foreach view parent joined left_joined
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+query TI
+SELECT view_sql_name, type FROM openivm_views ORDER BY view_sql_name;
+----
+aggregate_child	0
+joined	2
+left_joined	2
+parent	2
+projection_child	2
+
+# The children read the exact signed rows the shared parent recorded.
+foreach view projection_child aggregate_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# A child that trails two parent refreshes catches up from the retained rows.
+statement ok
+INSERT INTO orders VALUES (10,5,3,'e'), (11,5,3,'e');
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('projection_child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM projection_child EXCEPT ALL FROM expected_projection_child)),
+       (SELECT count(*) FROM (FROM expected_projection_child EXCEPT ALL FROM projection_child));
+----
+0	0
+
+statement ok
+DELETE FROM orders WHERE id = 10;
+
+statement ok
+UPDATE orders SET amount = NULL WHERE id = 11;
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+foreach view projection_child aggregate_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# Refreshing the parent cascades to its children.
+statement ok
+SET openivm_cascade_refresh='downstream';
+
+statement ok
+INSERT INTO orders VALUES (12,1,10,'a'), (13,6,0,'f');
+
+statement ok
+UPDATE orders SET customer = 6 WHERE id = 3;
+
+statement ok
+DELETE FROM orders WHERE id = 6;
+
+statement ok
+PRAGMA refresh('parent');
+
+foreach view parent projection_child aggregate_child
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+# A rolled-back refresh leaves the shared table, its recorded rows and the children as they were.
+statement ok
+CREATE TABLE parent_before AS FROM parent;
+
+statement ok
+CREATE TABLE projection_child_before AS FROM projection_child;
+
+statement ok
+INSERT INTO orders VALUES (14,7,70,'g'), (15,7,70,'g');
+
+statement ok
+UPDATE orders SET amount = 12 WHERE id = 1;
+
+statement ok
+DELETE FROM orders WHERE id = 12;
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('projection_child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM projection_child EXCEPT ALL FROM expected_projection_child)),
+       (SELECT count(*) FROM (FROM expected_projection_child EXCEPT ALL FROM projection_child));
+----
+0	0
+
+statement ok
+ROLLBACK;
+
+foreach view parent projection_child
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM {view}_before)),
+       (SELECT count(*) FROM (FROM {view}_before EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# A refresh whose transaction also fails on a later statement is undone with it.
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('parent');
+
+statement error
+SELECT CAST('not a number' AS INTEGER);
+----
+Conversion Error
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM parent_before)),
+       (SELECT count(*) FROM (FROM parent_before EXCEPT ALL FROM parent));
+----
+0	0
+
+# The pending source changes are applied exactly once by the next refresh.
+foreach view parent projection_child aggregate_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# The layout and pending changes survive a reopen.
+statement ok
+INSERT INTO orders VALUES (16,8,80,'h');
+
+statement ok
+DELETE FROM orders WHERE id = 14;
+
+restart
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+foreach view parent projection_child aggregate_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# CREATE OR REPLACE switches the parent to separate storage and hands its children the old/new difference,
+# together with a parent change they had not consumed yet.
+statement ok
+INSERT INTO orders VALUES (17,9,-9,'i'), (18,9,90,'i');
+
+statement ok
+PRAGMA refresh('parent');
+
+statement ok
+CREATE OR REPLACE VIEW expected_parent AS SELECT customer, amount, note FROM orders WHERE amount IS NULL OR amount <> 10;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW parent AS SELECT customer, amount, note FROM orders WHERE amount IS NULL OR amount <> 10;
+
+query II
+SELECT (SELECT count(*) FROM duckdb_views() WHERE view_name = 'openivm_data_' || v.view_name),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data_' || v.view_name)
+FROM openivm_views v WHERE v.view_sql_name = 'parent';
+----
+0	1
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+foreach view projection_child aggregate_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+statement ok
+INSERT INTO orders VALUES (19,9,10,'j'), (20,9,19,'j');
+
+statement ok
+UPDATE orders SET amount = 10 WHERE id = 18;
+
+foreach view parent projection_child aggregate_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+# Replacing a shared view that has no dependents.
+statement ok
+CREATE OR REPLACE VIEW expected_joined AS
+SELECT o.id, o.amount, c.region FROM orders o JOIN customers c ON o.customer = c.customer WHERE o.id > 3;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW joined AS
+SELECT o.id, o.amount, c.region FROM orders o JOIN customers c ON o.customer = c.customer WHERE o.id > 3;
+
+statement ok
+INSERT INTO customers VALUES (9,'west');
+
+statement ok
+DELETE FROM orders WHERE id = 5;
+
+statement ok
+PRAGMA refresh('joined');
+
+query II
+SELECT (SELECT count(*) FROM (FROM joined EXCEPT ALL FROM expected_joined)),
+       (SELECT count(*) FROM (FROM expected_joined EXCEPT ALL FROM joined));
+----
+0	0
+
+# A view created with the separate copy, as by earlier builds, keeps it when the default is back on.
+statement ok
+SET openivm_shared_native_publication = false;
+
+statement ok
+CREATE VIEW expected_copied AS SELECT id, customer, amount FROM orders WHERE customer IS NOT NULL;
+
+statement ok
+CREATE VIEW expected_copied_child AS SELECT customer, amount + 1 AS next_amount FROM expected_copied;
+
+statement ok
+CREATE MATERIALIZED VIEW copied AS SELECT id, customer, amount FROM orders WHERE customer IS NOT NULL;
+
+statement ok
+RESET openivm_shared_native_publication;
+
+query T
+SELECT current_setting('openivm_shared_native_publication');
+----
+true
+
+# The child of a copied parent is created with the default and shares its own storage.
+statement ok
+CREATE MATERIALIZED VIEW copied_child AS SELECT customer, amount + 1 AS next_amount FROM copied;
+
+query TII
+SELECT v.view_sql_name,
+       (SELECT count(*) FROM duckdb_views() WHERE view_name = 'openivm_data_' || v.view_name),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data_' || v.view_name)
+FROM openivm_views v WHERE v.view_sql_name IN ('copied', 'copied_child') ORDER BY v.view_sql_name;
+----
+copied	0	1
+copied_child	1	0
+
+statement ok
+INSERT INTO orders VALUES (21,10,1,'k'), (22,NULL,2,'k'), (23,10,1,'k');
+
+statement ok
+UPDATE orders SET customer = NULL WHERE id = 16;
+
+statement ok
+UPDATE orders SET amount = 100 WHERE id = 7;
+
+statement ok
+DELETE FROM orders WHERE id = 1;
+
+restart
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+foreach view copied copied_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+query TII
+SELECT v.view_sql_name,
+       (SELECT count(*) FROM duckdb_views() WHERE view_name = 'openivm_data_' || v.view_name),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data_' || v.view_name)
+FROM openivm_views v WHERE v.view_sql_name IN ('copied', 'copied_child') ORDER BY v.view_sql_name;
+----
+copied	0	1
+copied_child	1	0
+
+# Replacing the copied view keeps the copy; its child still receives exact rows.
+statement ok
+CREATE OR REPLACE VIEW expected_copied AS SELECT id, customer, amount FROM orders WHERE customer IS NOT NULL AND id <> 21;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW copied AS SELECT id, customer, amount FROM orders WHERE customer IS NOT NULL AND id <> 21;
+
+statement ok
+INSERT INTO orders VALUES (24,10,3,'l');
+
+foreach view copied copied_child
+
+statement ok
+PRAGMA refresh('{view}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
+       (SELECT count(*) FROM (FROM expected_{view} EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+statement ok
+DROP MATERIALIZED VIEW parent CASCADE;
+
+statement ok
+DROP MATERIALIZED VIEW copied CASCADE;
+
+statement ok
+DROP MATERIALIZED VIEW joined;
+
+statement ok
+DROP MATERIALIZED VIEW left_joined;
+
+query III
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm_visible_%'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm_data_%'),
+       (SELECT count(*) FROM duckdb_views() WHERE view_name LIKE 'openivm_data_%');
+----
+0	0	0
