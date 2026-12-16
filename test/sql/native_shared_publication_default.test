@@ -202,7 +202,13 @@ DELETE FROM orders WHERE id = 6;
 statement ok
 PRAGMA refresh('parent');
 
-foreach view parent projection_child aggregate_child
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+foreach view projection_child aggregate_child
 
 query II
 SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM expected_{view})),
@@ -272,6 +278,12 @@ BEGIN;
 statement ok
 PRAGMA refresh('parent');
 
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
 statement error
 SELECT CAST('not a number' AS INTEGER);
 ----
@@ -332,6 +344,12 @@ INSERT INTO orders VALUES (17,9,-9,'i'), (18,9,90,'i');
 
 statement ok
 PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
 
 statement ok
 CREATE OR REPLACE VIEW expected_parent AS SELECT customer, amount, note FROM orders WHERE amount IS NULL OR amount <> 10;
