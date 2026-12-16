@@ -1,0 +1,382 @@
+# name: test/sql/ducklake_snapshot_publication.test
+# description: DuckLake materialized views publish a view pinned to their maintenance snapshot by default, and snapshot expiry keeps every pinned snapshot
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository'; LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:__TEST_DIR__/snapshot_publication.ducklake' AS dl (DATA_PATH '__TEST_DIR__/snapshot_publication_files');
+CREATE TABLE dl.src(id INTEGER, k INTEGER, v INTEGER);
+INSERT INTO dl.src SELECT i, i % 5, i FROM range(100) t(i);
+CREATE TABLE dl.other(x INTEGER);
+CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k;
+CREATE MATERIALIZED VIEW dl.big AS SELECT k, s FROM dl.totals WHERE s > 1000;
+CREATE MATERIALIZED VIEW dl.having_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k HAVING SUM(v) > 1000;
+CREATE MATERIALIZED VIEW dl.top_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k ORDER BY s DESC LIMIT 2;
+SET openivm_snapshot_publication=false;
+CREATE MATERIALIZED VIEW dl.copied AS SELECT k, COUNT(*) AS c FROM dl.src GROUP BY k;
+RESET openivm_snapshot_publication;
+
+# Unordered views publish a pinned view; HAVING, top-k and opted-out views keep the physical copy.
+query TT
+SELECT 'view', list(view_name ORDER BY view_name) FROM duckdb_views() WHERE database_name='dl' AND starts_with(view_name, 'openivm_visible_')
+UNION ALL
+SELECT 'table', list(table_name ORDER BY table_name) FROM duckdb_tables() WHERE database_name='dl' AND starts_with(table_name, 'openivm_visible_')
+ORDER BY 1;
+----
+table	[openivm_visible___openivm_mv_646c_6d61696e_636f70696564_, openivm_visible___openivm_mv_646c_6d61696e_686176696e675f746f74616c73_, openivm_visible___openivm_mv_646c_6d61696e_746f705f746f74616c73_]
+view	[openivm_visible___openivm_mv_646c_6d61696e_626967_, openivm_visible___openivm_mv_646c_6d61696e_746f74616c73_]
+
+statement ok
+CREATE VIEW mismatches AS
+SELECT 'totals' AS mv, count(*) AS n FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals))
+UNION ALL
+SELECT 'big', count(*) FROM ((SELECT * FROM dl.big EXCEPT ALL SELECT k, s FROM dl.totals WHERE s > 1000)
+  UNION ALL (SELECT k, s FROM dl.totals WHERE s > 1000 EXCEPT ALL SELECT * FROM dl.big))
+UNION ALL
+SELECT 'having_totals', count(*) FROM ((SELECT * FROM dl.having_totals EXCEPT ALL SELECT k, SUM(v) FROM dl.src GROUP BY k HAVING SUM(v) > 1000)
+  UNION ALL (SELECT k, SUM(v) FROM dl.src GROUP BY k HAVING SUM(v) > 1000 EXCEPT ALL SELECT * FROM dl.having_totals))
+UNION ALL
+SELECT 'top_totals', count(*) FROM ((SELECT * FROM dl.top_totals EXCEPT ALL (SELECT k, SUM(v) AS s FROM dl.src GROUP BY k ORDER BY s DESC LIMIT 2))
+  UNION ALL ((SELECT k, SUM(v) AS s FROM dl.src GROUP BY k ORDER BY s DESC LIMIT 2) EXCEPT ALL SELECT * FROM dl.top_totals))
+UNION ALL
+SELECT 'copied', count(*) FROM ((SELECT * FROM dl.copied EXCEPT ALL SELECT k, COUNT(*) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, COUNT(*) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.copied));
+
+# Every pinned snapshot still exists.
+statement ok
+CREATE VIEW dangling_pins AS
+SELECT count(*) AS n FROM duckdb_views() p
+WHERE p.database_name='dl' AND starts_with(p.view_name, 'openivm_visible_')
+AND NOT EXISTS (SELECT 1 FROM dl.snapshots() s WHERE contains(p.sql, 'AT (VERSION => ' || s.snapshot_id || ')'));
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0;
+----
+
+# Incremental refresh of inserts, updates and deletes.
+statement ok
+INSERT INTO dl.src VALUES (100, 1, 1000), (101, 7, 7);
+UPDATE dl.src SET v = v + 1 WHERE id < 10;
+DELETE FROM dl.src WHERE id BETWEEN 50 AND 54;
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+statement ok
+PRAGMA refresh('dl.big');
+
+statement ok
+PRAGMA refresh('dl.having_totals');
+
+statement ok
+PRAGMA refresh('dl.top_totals');
+
+statement ok
+PRAGMA refresh('dl.copied');
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0;
+----
+
+# The refresh moved the pin.
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name='dl' AND starts_with(view_name, 'openivm_visible_')
+AND contains(sql, 'AT (VERSION => ' || (SELECT id FROM dl.current_snapshot()) || ')');
+----
+0
+
+# Cascade: refreshing the parent republishes the snapshot-published child.
+statement ok
+SET openivm_cascade_refresh='downstream';
+
+statement ok
+INSERT INTO dl.src VALUES (102, 2, 5000);
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+statement ok
+RESET openivm_cascade_refresh;
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
+----
+
+# Full refresh.
+statement ok
+SET openivm_refresh_mode='full';
+
+statement ok
+DELETE FROM dl.src WHERE k = 3;
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+statement ok
+PRAGMA refresh('dl.big');
+
+statement ok
+RESET openivm_refresh_mode;
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
+----
+
+# A refresh inside BEGIN/COMMIT publishes its new pin.
+statement ok
+INSERT INTO dl.src VALUES (103, 4, 40), (104, 8, 8);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv = 'totals';
+----
+
+statement ok
+COMMIT;
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv = 'totals';
+----
+
+# A failed refresh rolls back and leaves the published pin in place.
+statement ok
+CREATE TABLE before_refresh AS SELECT * FROM dl.totals;
+INSERT INTO dl.src VALUES (105, 1, 11);
+SET openivm_test_fail_point='data_statement_error';
+
+statement error
+PRAGMA refresh('dl.totals');
+----
+data_statement_error
+
+statement ok
+SET openivm_test_fail_point='';
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT * FROM before_refresh)
+  UNION ALL (SELECT * FROM before_refresh EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+# The retry recomputes the view. Interruptions after the data commit are covered with explicit metadata
+# placement in metadata_location.test.
+statement ok
+PRAGMA refresh('dl.totals');
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv = 'totals';
+----
+
+statement ok
+PRAGMA refresh('dl.big');
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
+----
+
+# Expiry keeps the pinned snapshots and expires the rest of DuckLake's selection.
+statement ok
+INSERT INTO dl.other VALUES (1);
+INSERT INTO dl.other VALUES (2);
+
+statement ok
+CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+# An expiry OpenIVM does not rewrite is refused rather than expiring a pin.
+statement error
+SELECT * FROM ducklake_expire_snapshots('dl', older_than => now());
+----
+which an OpenIVM materialized view publishes
+
+# Arguments are evaluated in the caller's session.
+statement ok
+SET VARIABLE expire_catalog = 'dl';
+
+statement ok
+CALL ducklake_expire_snapshots(getvariable('expire_catalog'), older_than => now());
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) < n FROM snapshots_before;
+----
+true
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+statement ok
+CALL ducklake_cleanup_old_files('dl', cleanup_all => true);
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
+----
+
+# Refreshes after expiry keep working.
+statement ok
+INSERT INTO dl.src VALUES (106, 9, 9);
+
+statement ok
+PRAGMA refresh('dl.totals');
+PRAGMA refresh('dl.big');
+PRAGMA refresh('dl.having_totals');
+PRAGMA refresh('dl.top_totals');
+PRAGMA refresh('dl.copied');
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0;
+----
+
+# CHECKPOINT expires with expire_older_than and keeps the pins.
+statement ok
+CALL dl.set_option('expire_older_than', '1 millisecond');
+
+statement ok
+INSERT INTO dl.src VALUES (107, 0, 70);
+
+statement ok
+PRAGMA refresh('dl.totals');
+PRAGMA refresh('dl.big');
+PRAGMA refresh('dl.having_totals');
+PRAGMA refresh('dl.top_totals');
+PRAGMA refresh('dl.copied');
+
+statement ok
+INSERT INTO dl.other VALUES (3);
+INSERT INTO dl.other VALUES (4);
+
+statement ok
+DROP TABLE snapshots_before;
+CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+statement ok
+CHECKPOINT dl;
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) < n FROM snapshots_before;
+----
+true
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0;
+----
+
+# A CHECKPOINT inside the transaction of a refresh does not wait on that refresh.
+statement ok
+INSERT INTO dl.src VALUES (108, 2, 3);
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+statement ok
+CHECKPOINT dl;
+
+statement ok
+COMMIT;
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+statement ok
+PRAGMA refresh('dl.big');
+
+query TI
+SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
+----
+
+# Expiry while another connection reads: the reader's transaction keeps its pin's result, and sees the new one after it commits.
+statement ok con1
+LOAD ducklake;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT SUM(s) FROM dl.totals;
+----
+9889
+
+statement ok
+INSERT INTO dl.src VALUES (109, 1, 1000);
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+statement ok
+INSERT INTO dl.other VALUES (5);
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => now());
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query I con1
+SELECT SUM(s) FROM dl.totals;
+----
+9889
+
+statement ok con1
+COMMIT;
+
+query I con1
+SELECT SUM(s) FROM dl.totals;
+----
+10889
+
+# CREATE OR REPLACE keeps the mode of the view it replaces.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.having_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k HAVING SUM(v) > 500;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.lone AS SELECT k, MAX(v) AS m FROM dl.src GROUP BY k;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.lone AS SELECT k, MIN(v) AS m FROM dl.src GROUP BY k;
+
+query TT
+SELECT 'view', list(view_name ORDER BY view_name) FROM duckdb_views() WHERE database_name='dl' AND starts_with(view_name, 'openivm_visible_')
+AND (contains(view_name, '686176696e675f746f74616c73') OR contains(view_name, '6c6f6e65'))
+UNION ALL
+SELECT 'table', list(table_name ORDER BY table_name) FROM duckdb_tables() WHERE database_name='dl' AND starts_with(table_name, 'openivm_visible_')
+AND (contains(table_name, '686176696e675f746f74616c73') OR contains(table_name, '6c6f6e65'))
+ORDER BY 1;
+----
+table	[openivm_visible___openivm_mv_646c_6d61696e_686176696e675f746f74616c73_]
+view	[openivm_visible___openivm_mv_646c_6d61696e_6c6f6e65_]
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.lone EXCEPT ALL SELECT k, MIN(v) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, MIN(v) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.lone));
+----
+0
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src WHERE v > 0 GROUP BY k;
+----
+snapshot-published materialized view with dependent views

@@ -129,10 +129,11 @@ SELECT count(*) FROM internal_schema_host."Control Space".openivm_views WHERE vi
 ----
 2
 
+# Each view's data and delta tables; its snapshot publication is a view.
 query I
 SELECT count(*) FROM duckdb_tables() t JOIN internal_schema_host."Control Space".openivm_views v ON t.table_name IN ('openivm_data_' || v.view_name, 'openivm_delta_' || v.view_name, 'openivm_visible_' || v.view_name) WHERE v.view_sql_name = 'totals' AND t.database_name = 'dl' AND t.schema_name = 'Lake Internal';
 ----
-6
+4
 
 query I
 SELECT count(*) FROM duckdb_tables() WHERE (database_name = 'dl' AND schema_name IN ('s1','Other Schema') AND starts_with(table_name, 'openivm_')) OR (database_name = 'internal_schema_host' AND schema_name = 'Lake Internal') OR (database_name = 'dl' AND schema_name = 'Control Space');

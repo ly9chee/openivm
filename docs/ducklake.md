@@ -287,32 +287,51 @@ DuckLake-backed views support the following operator families. The refresh strat
 - CTEs and decorrelated subqueries
 - Chained/cascading materialized views
 
-## Snapshot publication (experimental)
+## Snapshot publication
 
 ```sql
-SET openivm_snapshot_publication = true;
 CREATE MATERIALIZED VIEW dl.main.sales AS
 SELECT customer_id, SUM(amount) AS total FROM dl.main.orders GROUP BY customer_id;
 PRAGMA refresh('sales');
 ```
 
-New unordered DuckLake MVs without a publication HAVING filter can expose a view
-pinned to committed maintenance instead of writing a second complete table. This
-retains duplicate and NULL semantics, hides maintenance columns, and uses the
-maintenance table's DuckLake change feed for chained consumers. A child's stored
-query resolves the parent's current publication, rather than retaining its first
-snapshot. Turning the setting off affects future creation, not existing MVs.
+A new unordered DuckLake MV without a publication HAVING filter publishes a view
+pinned to its committed maintenance snapshot instead of writing a second complete
+table. Creation writes the result once, and each refresh moves the pin in its own
+commit after the maintenance commit, so readers see the previous or the new
+contents, never a partial refresh. This retains duplicate and NULL semantics,
+hides maintenance columns, and uses the maintenance table's DuckLake change feed
+for chained consumers. A child's stored query resolves the parent's current
+publication, rather than retaining its first snapshot. While a parent's refresh
+is interrupted, for example after its maintenance commit and before it moved its
+pin, its children skip their refreshes with a warning; the parent's next refresh
+recovers, and the children then catch up.
 
-This first implementation requires retaining snapshot history: do not expire
-snapshots referenced by these views. DuckLake does not protect view references
-from explicit snapshot expiration. With OpenIVM loaded, expiration and old-file
-cleanup calls warn when the catalog contains snapshot-published MVs. The warning
-is conservative, names the dependent MVs, and does not block deletion; dry runs
-and ordinary row DELETEs do not warn. HAVING and ordered/limited publication retain
-the physical-table path. CREATE OR REPLACE of a snapshot-published MV is explicitly
-unsupported; use DROP VIEW and CREATE. Snapshot advancement is performed by the
-native refresh executor; exported refresh SQL alone does not perform publication.
-The option defaults to false and does not enable snapshot publication in Spark.
+`CALL ducklake_expire_snapshots(...)`, including the call `CHECKPOINT` makes with
+`expire_older_than`, keeps every snapshot a materialized view is pinned to: OpenIVM
+replaces the call's arguments with DuckLake's own selection minus the pinned
+snapshots, so expiry removes everything else it would have removed. File cleanup
+and compaction keep the files a retained snapshot reads. Each refresh moves the
+pin forward, so a retained snapshot is released by the next refresh and the
+expiry after it. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
+`ducklake_expire_snapshots` or a call with a computed catalog name, is refused if
+it would remove a pinned snapshot. A reader's open transaction keeps the result it
+started with across expiry. As with plain DuckLake tables, file cleanup can delete
+files that only such a transaction still reads, so keep `delete_older_than`
+longer than reader transactions. Another process attached
+to the same catalog is not coordinated with: run expiry where the refreshes run.
+
+HAVING and ordered/limited publication keep the physical-table path. CREATE OR
+REPLACE keeps the mode of the view it replaces; it is not supported for a
+snapshot-published view with dependent views, or to give one a HAVING or
+ORDER BY/LIMIT publication (use DROP and CREATE). Snapshot-published views keep
+their refresh strategy instead of being reclassified. Snapshot advancement is
+performed by the native refresh executor; exported refresh SQL alone does not
+perform publication, and Spark does not use snapshot publication.
+
+`SET openivm_snapshot_publication = false` before CREATE keeps the physical copy,
+for example for a parent that will be replaced in place while it has dependent
+views. The setting affects future creation, not existing MVs.
 
 ## Limitations
 

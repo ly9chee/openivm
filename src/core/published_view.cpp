@@ -8,8 +8,15 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/common/printer.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
+#include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 namespace duckdb {
 
@@ -41,16 +48,141 @@ bool SharesNativePublicationStorage(ClientContext &context, const string &catalo
 	return IsPublicationView(context, catalog, schema, IncrementalTableNames::DataTableName(view_name));
 }
 
-void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan) {
+static string PinnedPublicationSQL(const string &published, const string &data_table, const string &query,
+                                   int64_t snapshot_id) {
+	auto pinned = SqlUtils::ReplaceTableReferences(query, data_table,
+	                                               data_table + " AT (VERSION => " + to_string(snapshot_id) + ")");
+	if (pinned == query) {
+		throw InternalException("Snapshot publication query does not reference its maintenance table");
+	}
+	return "CREATE OR REPLACE VIEW " + published + " AS " + pinned;
+}
+
+static int64_t SingleSnapshotId(Connection &con, const string &sql, const string &what) {
+	auto result = SqlUtils::QueryOrThrow(con, sql, "Could not read %s: %s", what);
+	if (result->RowCount() != 1 || result->Collection().GetValue(0, 0).IsNull()) {
+		throw CatalogException("Could not read %s", what);
+	}
+	return result->Collection().GetValue(0, 0).GetValue<int64_t>();
+}
+
+static constexpr const char *EXPIRE_SNAPSHOTS_FUNCTION = "ducklake_expire_snapshots";
+
+// The snapshots that OpenIVM publication views in `catalog` read, as committed now.
+static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string &catalog) {
+	auto views = SqlUtils::QueryOrThrow(
+	    con,
+	    "SELECT sql FROM duckdb_views() WHERE database_name = " + Value(catalog).ToSQLString() +
+	        " AND starts_with(view_name, " + Value(openivm::VISIBLE_TABLE_PREFIX).ToSQLString() + ")",
+	    "Could not read snapshot publications of '%s': %s", catalog);
+	static const string PIN = "AT (VERSION => ";
+	vector<int64_t> pins;
+	for (idx_t row = 0; row < views->RowCount(); row++) {
+		auto sql = views->Collection().GetValue(0, row).ToString();
+		for (auto position = sql.find(PIN); position != string::npos; position = sql.find(PIN, position + 1)) {
+			auto start = position + PIN.size();
+			pins.push_back(std::stoll(sql.substr(start, sql.find(')', start) - start)));
+		}
+	}
+	return pins;
+}
+
+// The snapshot ids a dry run of `call` (ducklake_expire_snapshots with dry_run => true) returns.
+static vector<int64_t> ExpiredSnapshotIds(Connection &con, const string &call) {
+	auto result = SqlUtils::QueryOrThrow(con, "SELECT snapshot_id FROM " + call,
+	                                     "Could not list the snapshots DuckLake would expire: %s");
+	vector<int64_t> ids;
+	for (idx_t row = 0; row < result->RowCount(); row++) {
+		ids.push_back(result->Collection().GetValue(0, row).GetValue<int64_t>());
+	}
+	return ids;
+}
+
+static bool IsExpireSnapshotsCall(const ParsedExpression &expression) {
+	return expression.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	       StringUtil::CIEquals(expression.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+	                            EXPIRE_SNAPSHOTS_FUNCTION);
+}
+
+void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::CALL_STATEMENT) {
+		return;
+	}
+	auto &call = statement.Cast<CallStatement>();
+	if (!call.function || !IsExpireSnapshotsCall(*call.function)) {
+		return;
+	}
+	auto &arguments = call.function->Cast<FunctionExpression>().GetArgumentsMutable();
+	if (arguments.empty()) {
+		return;
+	}
+	// Evaluate the arguments in the caller's session, which their expressions may read (getvariable, the
+	// transaction's now()). A call that cannot be evaluated here keeps its form; the optimizer check refuses
+	// it if it would expire a pinned snapshot.
+	string catalog;
+	string named_arguments;
+	string dry_run_argument;
+	try {
+		auto binder = Binder::CreateBinder(input.context);
+		for (idx_t i = 0; i < arguments.size(); i++) {
+			if (arguments[i].HasName() != (i > 0)) {
+				return;
+			}
+			auto expression = arguments[i].GetExpression().Copy();
+			ConstantBinder constant_binder(*binder, input.context, "ducklake_expire_snapshots argument");
+			auto value = ExpressionExecutor::EvaluateScalar(input.context, *constant_binder.Bind(expression));
+			if (i == 0) {
+				catalog = value.ToString();
+				continue;
+			}
+			auto name = arguments[i].GetName().GetIdentifierName();
+			if (StringUtil::CIEquals(name, "dry_run")) {
+				dry_run_argument = ", dry_run => " + value.ToSQLString();
+			} else {
+				named_arguments += ", " + name + " => " + value.ToSQLString();
+			}
+		}
+	} catch (std::exception &) {
+		return;
+	}
+	auto call_prefix = string(EXPIRE_SNAPSHOTS_FUNCTION) + "(" + Value(catalog).ToSQLString();
+	// DuckLake selects the snapshots itself; expire its selection minus the pinned ones. Read the pins after
+	// the selection: a publication pins the newest snapshot committed from this database when it is built,
+	// which a selection made earlier excludes, since DuckLake never expires the newest snapshot. So a pin
+	// published after this read is never in the selection, and one published before it is read here. Waiting
+	// on the mutation gate instead could deadlock a CHECKPOINT run inside a transaction that refreshed.
+	Connection con(*input.context.db);
+	auto selection = ExpiredSnapshotIds(con, call_prefix + named_arguments + ", dry_run => true)");
+	auto pins = PinnedPublicationSnapshots(con, catalog);
+	unordered_set<int64_t> pinned(pins.begin(), pins.end());
+	vector<Value> retained_selection;
+	for (auto id : selection) {
+		if (!pinned.count(id)) {
+			retained_selection.push_back(Value::BIGINT(id));
+		}
+	}
+	// An explicitly empty version list expires nothing. Parse the replacement so its named argument has the
+	// form the table-function binder reads.
+	Parser parser(SqlUtils::BuiltinParserOptions(input.context));
+	parser.ParseQuery("CALL " + call_prefix + ", versions => " +
+	                  Value::LIST(LogicalType::BIGINT, std::move(retained_selection)).ToSQLString() + dry_run_argument +
+	                  ")");
+	call.function = std::move(parser.statements[0]->Cast<CallStatement>().function);
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Expiry of %s retains %zu pinned publication snapshots\n", catalog.c_str(),
+	                    pinned.size());
+}
+
+void VerifyExpiryRetainsPublications(ClientContext &context, LogicalOperator &plan) {
 	for (auto &child : plan.children) {
-		WarnSnapshotHistoryDeletion(context, *child);
+		VerifyExpiryRetainsPublications(context, *child);
 	}
 	if (plan.type != LogicalOperatorType::LOGICAL_GET) {
 		return;
 	}
 	auto &get = plan.Cast<LogicalGet>();
-	if (get.function.GetName().GetIdentifierName() != "ducklake_expire_snapshots" &&
-	    get.function.GetName().GetIdentifierName() != "ducklake_cleanup_old_files") {
+	// Only expiry removes snapshots. File cleanup deletes files no surviving snapshot references; compaction
+	// keeps per-row snapshot ids, so a retained pin reads its rows from the compacted files.
+	if (!StringUtil::CIEquals(get.function.GetName().GetIdentifierName(), EXPIRE_SNAPSHOTS_FUNCTION)) {
 		return;
 	}
 	auto dry_run = get.named_parameters.find("dry_run");
@@ -60,52 +192,46 @@ void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan) 
 	D_ASSERT(!get.parameters.empty());
 	auto catalog = get.parameters[0].ToString();
 	Connection con(*context.db);
-	vector<string> affected;
-	for (auto &views_table : RefreshMetadata::MetadataTables(con, openivm::VIEWS_TABLE)) {
-		// Publications live in the MV's internal location; report the user-facing name.
-		auto views = SqlUtils::QueryOrThrow(
-		    con,
-		    "SELECT view_name, view_schema, COALESCE(view_sql_name, view_name), COALESCE(internal_schema, "
-		    "view_schema) FROM " +
-		        views_table + " WHERE " + SqlUtils::IdentifierEqualsSQL("view_catalog", Value(catalog).ToSQLString()),
-		    "Could not check snapshot publication before history deletion: %s");
-		for (idx_t row = 0; row < views->RowCount(); row++) {
-			auto schema = views->Collection().GetValue(1, row).ToString();
-			auto internal_schema = views->Collection().GetValue(3, row).ToString();
-			if (IsSnapshotPublication(context, catalog, internal_schema,
-			                          views->Collection().GetValue(0, row).ToString())) {
-				affected.push_back(
-				    SqlUtils::FullName(catalog, schema, views->Collection().GetValue(2, row).ToString()));
-			}
+	// The call as bound, as a dry run: a form the planner hook did not rewrite (a prepared or nested call)
+	// must not expire a pinned snapshot either.
+	string call = string(EXPIRE_SNAPSHOTS_FUNCTION) + "(" + Value(catalog).ToSQLString();
+	for (auto &parameter : get.named_parameters) {
+		auto name = parameter.first.GetIdentifierName();
+		if (!parameter.second.IsNull() && !StringUtil::CIEquals(name, "dry_run")) {
+			call += ", " + SqlUtils::QuoteIdentifier(name) + " => " + parameter.second.ToSQLString();
 		}
 	}
-	if (!affected.empty()) {
-		Printer::Print(
-		    "Warning: " + get.function.GetName().GetIdentifierName() + " on " + SqlUtils::QuoteIdentifier(catalog) +
-		    " may delete snapshot history required by OpenIVM materialized views: " + StringUtil::Join(affected, ", ") +
-		    ". Retain their pinned snapshots; deleting them can break reads. This operation is not blocked.");
+	call += ", dry_run => true)";
+	auto selection = ExpiredSnapshotIds(con, call);
+	if (selection.empty()) {
+		return;
+	}
+	auto pins = PinnedPublicationSnapshots(con, catalog);
+	unordered_set<int64_t> pinned(pins.begin(), pins.end());
+	for (auto id : selection) {
+		if (pinned.count(id)) {
+			throw CatalogException("%s would expire snapshot %lld of DuckLake catalog '%s', which an OpenIVM "
+			                       "materialized view publishes. Call it as CALL %s('%s', ...) with constant "
+			                       "arguments, which retains the snapshots materialized views read.",
+			                       EXPIRE_SNAPSHOTS_FUNCTION, (long long)id, catalog, EXPIRE_SNAPSHOTS_FUNCTION,
+			                       catalog);
+		}
 	}
 }
 
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
                                    const string &data_table, const string &query) {
-	// Use this writer's commit, not a newer commit from another catalog writer.
-	// An empty refresh can have no commit of its own; its maintenance is
-	// unchanged.
+	// The newest snapshot committed to the catalog from this database: the refresh's own commit, or a later
+	// one in which its maintenance table is unchanged, since refreshes of one view are serialized. An empty
+	// refresh can have no commit of its own; its maintenance is unchanged.
 	auto quoted_catalog = SqlUtils::QuoteIdentifier(catalog);
 	auto snapshot =
-	    con.Query("SELECT COALESCE((SELECT id FROM " + quoted_catalog +
-	              ".last_committed_snapshot()), (SELECT id FROM " + quoted_catalog + ".current_snapshot()))");
-	if (snapshot->HasError() || snapshot->RowCount() != 1 || snapshot->Collection().GetValue(0, 0).IsNull()) {
-		throw CatalogException("Could not resolve committed snapshot for publication '%s'", published);
-	}
-	auto pinned = SqlUtils::ReplaceTableReferences(
-	    query, data_table, data_table + " AT (VERSION => " + snapshot->Collection().GetValue(0, 0).ToString() + ")");
-	if (pinned == query) {
-		throw InternalException("Snapshot publication query does not reference its maintenance table");
-	}
+	    SingleSnapshotId(con,
+	                     "SELECT COALESCE((SELECT id FROM " + quoted_catalog +
+	                         ".last_committed_snapshot()), (SELECT id FROM " + quoted_catalog + ".current_snapshot()))",
+	                     "the committed snapshot for publication '" + published + "'");
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Pinning %s to committed maintenance snapshot\n", published.c_str());
-	return "CREATE OR REPLACE VIEW " + published + " AS " + pinned;
+	return PinnedPublicationSQL(published, data_table, query, snapshot);
 }
 
 string PublishedSourceViewName(string source_name) {

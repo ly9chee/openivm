@@ -377,11 +377,14 @@ true
 endloop
 
 # A dependent keeps binding the old publication layout when replacement normalizes its backing names.
+# Replacing a view that has dependents needs the physical publication.
 statement ok
 CREATE TABLE dl.topk_replace_src(id INT, k INT, "json:q" INT);
 INSERT INTO dl.topk_replace_src VALUES (1,1,7), (2,2,8), (3,3,9);
+SET openivm_snapshot_publication = false;
 CREATE MATERIALIZED VIEW dl.topk_replace_mv AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_replace_src;
+RESET openivm_snapshot_publication;
 CREATE MATERIALIZED VIEW dl.topk_replace_child AS SELECT id, "json:q" FROM dl.topk_replace_mv;
 
 statement ok
@@ -461,13 +464,16 @@ SELECT (SELECT count(*) FROM (FROM topk_time.pin_mv EXCEPT ALL FROM topk_pin_exp
 0	0
 
 # A reverse replacement keeps the public spelling and maps signed rows to
-# the physical publication names already bound by downstream views.
+# the physical publication names already bound by downstream views, which
+# needs the physical publication.
 statement ok
 CREATE TABLE dl.topk_reverse_src(id INT, k INT, "json:q" INT);
 INSERT INTO dl.topk_reverse_src VALUES (1,1,7), (2,1,8), (3,2,9), (4,NULL,10);
+SET openivm_snapshot_publication = false;
 CREATE MATERIALIZED VIEW dl.topk_reverse_mv AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
 FROM (SELECT * FROM dl.topk_reverse_src ORDER BY id LIMIT 2) q;
+RESET openivm_snapshot_publication;
 CREATE MATERIALIZED VIEW dl.topk_reverse_child AS SELECT id, "json:q" FROM dl.topk_reverse_mv;
 CREATE VIEW topk_reverse_expected AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_reverse_src;

@@ -41,6 +41,9 @@ private:
 	shared_ptr<const ViewRecord> view_record;
 	// The record serving reads of `view_name`, or null when they go to SQL.
 	const ViewRecord *Record(const string &view_name) const;
+	// Whether any view reads one of `sources` in `view_name`'s internal location.
+	bool HasConsumers(const string &view_name, const vector<string> &sources,
+	                  optional_ptr<TransactionalMVMetadataState> transaction_state);
 	// A missing delta row reads as SQL NULL. An absent optional requires a live read.
 	optional<Value> CachedValue(const string &view_name, const string &column, const string *delta = nullptr) const;
 	static RefreshType ParseViewType(const string &view_name, const Value &type_value);
@@ -273,6 +276,8 @@ public:
 	vector<string> CascadeOrder(const string &view_name, const string &cascade_mode);
 	bool HasDownstreamViews(const string &view_name, bool include_published = true,
 	                        optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
+	bool HasSnapshotPublicationConsumers(const string &view_name,
+	                                     optional_ptr<TransactionalMVMetadataState> transaction_state = nullptr);
 
 	// Select a multi-target pipeline and topologically order its induced dependency graph.
 	vector<string> GetPipelineRefreshOrder(const vector<string> &targets, const string &cascade_mode);

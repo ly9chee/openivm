@@ -593,6 +593,36 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
+	// A child of a snapshot-published view reads its parent's maintenance table history. A parent refresh
+	// interrupted after its maintenance commit has not moved its pin yet; consuming that history would advance
+	// this view past changes its parent does not publish, and the parent's recovery would not repeat them.
+	if (view_record) {
+		string interrupted_parents;
+		for (auto &source : view_record->deltas) {
+			auto table = source.find("table_name");
+			if (table == source.end() || table->second.IsNull() ||
+			    !StringUtil::StartsWith(table->second.ToString(), openivm::DATA_TABLE_PREFIX)) {
+				continue;
+			}
+			auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
+			auto state =
+			    SqlUtils::QueryOrThrow(probe_con,
+			                           "SELECT 1 FROM " + metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
+			                               RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
+			                           "Could not read the refresh state of the source of '%s': %s", display_name);
+			if (state->RowCount() != 0) {
+				interrupted_parents +=
+				    (interrupted_parents.empty() ? "'" : ", '") + RefreshMetadata::KeyDisplayName(parent) + "'";
+			}
+		}
+		if (!interrupted_parents.empty()) {
+			Printer::Print("Warning: skipping refresh of '" + display_name + "' until its source materialized view " +
+			               interrupted_parents + " completes its interrupted refresh.");
+			profiler.AddTotal();
+			profiler.Flush();
+			return;
+		}
+	}
 	// Before anything reads source deltas, including the empty-delta shortcut below.
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
 	bool was_interrupted = false;

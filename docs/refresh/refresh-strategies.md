@@ -56,8 +56,10 @@ attempt for the current version, and runs a full refresh. An error after DuckLak
 publication starts reaches the caller because the old backing state may have changed.
 
 Automatic reclassification covers native MVs with metadata in the same database and
-DuckLake MVs with native metadata. It applies to views without refresh hooks.
-DuckLake snapshot-published views keep their existing refresh strategy. Views created before
+DuckLake MVs with native metadata that publish a physical table (HAVING, ORDER BY/LIMIT,
+or created with `openivm_snapshot_publication = false`). It applies to views without
+refresh hooks. Snapshot-published DuckLake views, the default, keep their existing
+refresh strategy. Views created before
 OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 
 ## Upsert compilation by view type

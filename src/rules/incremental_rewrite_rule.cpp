@@ -126,7 +126,7 @@ unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientC
 
 void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionInput &input,
                                                             duckdb::unique_ptr<LogicalOperator> &plan) {
-	WarnSnapshotHistoryDeletion(input.context, *plan);
+	VerifyExpiryRetainsPublications(input.context, *plan);
 	if (plan->children.empty()) {
 		return;
 	}

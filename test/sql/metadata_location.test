@@ -61,7 +61,8 @@ AND (starts_with(table_name,'openivm_data_') OR starts_with(table_name,'openivm_
 0
 
 # One fixture covers every durable boundary and the ordinary rollback path.
-# Before the data commit the old bag survives; afterward the new bag is visible.
+# Before the data commit the old bag survives; afterward the new bag is visible, except that a
+# snapshot-published DuckLake view shows the old bag until a refresh moves its pin.
 foreach point,committed,pending,mode after_intent,false,true,incremental partial_data,false,true,incremental before_data_commit,false,true,incremental after_data_commit,true,true,incremental after_data_commit,true,true,full data_statement_error,false,false,incremental
 
 statement ok
@@ -88,7 +89,7 @@ WHERE view_sql_name='totals';
 true
 
 query I
-SELECT CASE WHEN ${committed} THEN
+SELECT CASE WHEN ${committed} AND '${backend}' = 'duckdb' THEN
 (SELECT count(*) FROM ((SELECT * FROM data.observation.totals EXCEPT ALL SELECT k,SUM(v),COUNT(*) FROM data.observation.orders GROUP BY k)
 UNION ALL (SELECT k,SUM(v),COUNT(*) FROM data.observation.orders GROUP BY k EXCEPT ALL SELECT * FROM data.observation.totals)))
 ELSE (SELECT count(*) FROM ((SELECT * FROM data.observation.totals EXCEPT ALL SELECT * FROM before_refresh)

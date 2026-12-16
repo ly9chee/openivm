@@ -3,6 +3,7 @@
 #include "core/metadata_location.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "sql_dialect.hpp"
 
 namespace duckdb {
@@ -11,7 +12,10 @@ namespace duckdb {
 // columns, independent of the maintenance plan's helper columns and filters.
 string PublishedViewName(const string &view_name);
 string PublishedSourceViewName(string source_name);
-void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan);
+// Each snapshot publication pins one DuckLake snapshot. CALL ducklake_expire_snapshots keeps
+// DuckLake's selection minus those pins (pre-bind hook); any expiry that would still remove one is refused.
+void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLStatement &statement);
+void VerifyExpiryRetainsPublications(ClientContext &context, LogicalOperator &plan);
 bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
                            const string &view_name);
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,

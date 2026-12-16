@@ -563,7 +563,8 @@ SELECT count(*) FROM (
 ----
 0
 
-# Projection chains use the upstream MV's materialized data table directly.
+# Projection chains use the upstream MV's materialized data table directly: a child of a
+# snapshot-published parent reads the parent's maintenance table history.
 statement ok
 CREATE TABLE dl.bronze.catalog_chain_base (id INT, amount INT);
 
@@ -584,7 +585,7 @@ FROM openivm_delta_tables
 WHERE view_name = '__openivm_mv_646c_73696c766572_636174616c6f675f636861696e5f6c32_'
 ORDER BY table_name;
 ----
-openivm_visible___openivm_mv_646c_62726f6e7a65_636174616c6f675f636861696e5f6c31_	dl
+openivm_data___openivm_mv_646c_62726f6e7a65_636174616c6f675f636861696e5f6c31_	dl
 
 statement ok
 INSERT INTO dl.bronze.catalog_chain_base VALUES (3, 30);
@@ -632,9 +633,16 @@ INSERT INTO dl.bronze.catalog_window_base VALUES
   ('A', DATE '2026-01-02', 8, 22),
   ('B', DATE '2026-01-01', 30, 40);
 
+# The legacy delta layout below belongs to a physically published parent.
+statement ok
+SET openivm_snapshot_publication = false;
+
 statement ok
 CREATE MATERIALIZED VIEW dl.bronze.catalog_window_l1 AS
   SELECT sym, trade_date, low_price, high_price FROM dl.bronze.catalog_window_base;
+
+statement ok
+RESET openivm_snapshot_publication;
 
 statement ok
 CREATE MATERIALIZED VIEW dl.silver.catalog_window_l2 AS
@@ -2341,8 +2349,15 @@ INSERT INTO dl.pub_append_l VALUES (1,10),(2,20),(NULL,30);
 statement ok
 INSERT INTO dl.pub_append_r VALUES (1,'a'),(1,'a');
 
+# This covers the physical publication's change capture.
+statement ok
+SET openivm_snapshot_publication = false;
+
 statement ok
 CREATE MATERIALIZED VIEW dl.pub_append_parent AS SELECT l.k,l.v,r.label FROM dl.pub_append_l l LEFT JOIN dl.pub_append_r r ON l.k=r.k;
+
+statement ok
+RESET openivm_snapshot_publication;
 
 statement ok
 CREATE MATERIALIZED VIEW dl.pub_append_child AS SELECT * FROM dl.pub_append_parent;

@@ -456,13 +456,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
 		return std::move(result);
 	};
-	if (staged_cross_catalog_replace &&
-	    IsSnapshotPublication(context, internal_target_catalog, internal_target_schema, view_name)) {
-		if (parse_data_ref.reclassify) {
-			return finish_reclassification();
-		}
-		throw NotImplementedException("CREATE OR REPLACE is not supported for "
-		                              "snapshot-published materialized views");
+	// A replacement keeps the publication mode of the view it replaces.
+	const bool replaced_snapshot_publication =
+	    staged_cross_catalog_replace &&
+	    IsSnapshotPublication(context, internal_target_catalog, internal_target_schema, view_name);
+	if (replaced_snapshot_publication && parse_data_ref.reclassify) {
+		return finish_reclassification();
 	}
 	string staged_data_table = "openivm_stage_" + view_name;
 	string staged_qdt = internal_catalog_prefix + SqlUtils::QuoteIdentifier(staged_data_table);
@@ -1577,6 +1576,15 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		dependency_metadata.SnapshotTransaction(context);
 		auto transaction_state = TransactionalMVMetadataState::TryGet(context);
 		has_downstream_views = dependency_metadata.HasDownstreamViews(view_name, true, transaction_state);
+		if (replaced_snapshot_publication &&
+		    (has_downstream_views ||
+		     dependency_metadata.HasSnapshotPublicationConsumers(view_name, transaction_state))) {
+			// Dependent views read this view's maintenance changes and bind its publication schema; a
+			// replacement would have to carry both across the swap, as the physical publication does.
+			throw NotImplementedException(
+			    "CREATE OR REPLACE is not supported for a snapshot-published materialized view with dependent "
+			    "views. Drop and create it, or create it with SET openivm_snapshot_publication = false");
+		}
 		preserve_consumer_deltas =
 		    !target_is_ducklake && dependency_metadata.HasDownstreamViews(view_name, false, transaction_state);
 	}
@@ -2294,15 +2302,23 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			ddl.push_back("DROP TABLE IF EXISTS " + published);
 			ddl.push_back("DROP TABLE IF EXISTS " + published_delta);
 		}
-		bool snapshot_publication = target_is_ducklake && !parse_data_ref.is_replace && having_where.empty() &&
-		                            top_k_view_suffix.empty() &&
-		                            SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", false);
+		// HAVING and ORDER BY/LIMIT publish a filtered or ranked relation, which needs its own table.
+		bool snapshot_publication =
+		    target_is_ducklake && !spark_schema_only && having_where.empty() && top_k_view_suffix.empty() &&
+		    (parse_data_ref.is_replace ? replaced_snapshot_publication
+		                               : SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", true));
+		if (replaced_snapshot_publication && !snapshot_publication) {
+			throw NotImplementedException("CREATE OR REPLACE cannot give a snapshot-published materialized view a "
+			                              "HAVING or ORDER BY/LIMIT publication. Drop and create it instead");
+		}
 		if (snapshot_publication) {
-			// Time travel reads within a maintenance write transaction see pending
-			// changes. Pin only committed maintenance, then create the public
-			// objects.
-			ddl.push_back("COMMIT");
-			ddl.push_back("BEGIN TRANSACTION");
+			if (batch_ducklake_creation) {
+				// Time travel reads within a maintenance write transaction see pending
+				// changes. Pin only committed maintenance, then create the public
+				// objects. A replacement's staged statements have already committed.
+				ddl.push_back("COMMIT");
+				ddl.push_back("BEGIN TRANSACTION");
+			}
 			ddl.push_back(EncodeDDLOperation(OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX,
 			                                 {view_target_catalog, published, qdt, published_query}));
 		} else if (!share_native_storage) {
@@ -2321,7 +2337,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			              " AS SELECT *, 1::INTEGER AS openivm_multiplicity, " + string(openivm::UTC_NOW_SQL) +
 			              " AS openivm_timestamp FROM " + published + " LIMIT 0");
 		}
-		if (parse_data_ref.is_replace) {
+		if (parse_data_ref.is_replace && !snapshot_publication) {
 			ddl.push_back(BuildPublishViewSQL(
 			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
 			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,

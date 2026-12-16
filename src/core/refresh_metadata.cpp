@@ -1828,21 +1828,16 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	return order;
 }
 
-bool RefreshMetadata::HasDownstreamViews(const string &view_name, bool include_published,
-                                         optional_ptr<TransactionalMVMetadataState> transaction_state) {
+bool RefreshMetadata::HasConsumers(const string &view_name, const vector<string> &sources,
+                                   optional_ptr<TransactionalMVMetadataState> transaction_state) {
 	auto internal = GetInternalLocation(view_name);
 	auto matches = [&](Connection &reader, const MetadataLocation &location, const string &target) {
-		auto predicate = "(" +
-		                 SourcePredicate(SqlUtils::DeltaName(view_name), internal.catalog_name, internal.schema_name,
-		                                 location.catalog, DEFAULT_SCHEMA) +
-		                 ")";
-		if (include_published) {
-			for (auto &source : {SqlUtils::DeltaName(PublishedViewName(view_name)), PublishedViewName(view_name)}) {
-				predicate += " OR (" +
-				             SourcePredicate(source, internal.catalog_name, internal.schema_name, location.catalog,
-				                             DEFAULT_SCHEMA) +
-				             ")";
-			}
+		string predicate;
+		for (auto &source : sources) {
+			predicate +=
+			    string(predicate.empty() ? "" : " OR ") + "(" +
+			    SourcePredicate(source, internal.catalog_name, internal.schema_name, location.catalog, DEFAULT_SCHEMA) +
+			    ")";
 		}
 		auto result = SqlUtils::QueryOrThrow(reader, "SELECT 1 FROM " + target + " WHERE " + predicate + " LIMIT 1",
 		                                     "Cannot resolve downstream consumers for '%s': %s", view_name);
@@ -1851,6 +1846,22 @@ bool RefreshMetadata::HasDownstreamViews(const string &view_name, bool include_p
 		return result->RowCount() != 0;
 	};
 	return AnyMetadataOwnership(con, openivm::DELTA_TABLES_TABLE, transaction_state, matches);
+}
+
+bool RefreshMetadata::HasDownstreamViews(const string &view_name, bool include_published,
+                                         optional_ptr<TransactionalMVMetadataState> transaction_state) {
+	vector<string> sources {SqlUtils::DeltaName(view_name)};
+	if (include_published) {
+		sources.push_back(SqlUtils::DeltaName(PublishedViewName(view_name)));
+		sources.push_back(PublishedViewName(view_name));
+	}
+	return HasConsumers(view_name, sources, transaction_state);
+}
+
+bool RefreshMetadata::HasSnapshotPublicationConsumers(const string &view_name,
+                                                      optional_ptr<TransactionalMVMetadataState> transaction_state) {
+	// A child of a snapshot publication reads its parent's maintenance table history.
+	return HasConsumers(view_name, {IncrementalTableNames::DataTableName(view_name)}, transaction_state);
 }
 
 static constexpr char VIEW_LIST_JSON_PREFIX[] = "json:";

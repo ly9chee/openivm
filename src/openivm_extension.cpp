@@ -25,6 +25,7 @@
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "core/parser.hpp"
+#include "core/published_view.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
 #include "rules/incremental_rewrite_rule.hpp"
@@ -185,8 +186,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_profile_retention_days",
 	     "delete refresh profile rows older than this many days when profiling is written", LogicalType::BIGINT,
 	     Value::BIGINT(31)},
-	    {"openivm_snapshot_publication", "publish unordered DuckLake materialized views through retained snapshots",
-	     LogicalType::BOOLEAN, off},
+	    {"openivm_snapshot_publication",
+	     "publish new unordered DuckLake materialized views as a view pinned to their committed maintenance "
+	     "snapshot instead of a second physical copy; false keeps the copy, which CREATE OR REPLACE of a view "
+	     "with dependent views requires",
+	     LogicalType::BOOLEAN, on},
 	    {"openivm_shared_native_publication", "share storage for unordered native projection materialized views",
 	     LogicalType::BOOLEAN, off},
 	    {openivm::INTERNAL_SCHEMA_SETTING,
@@ -372,6 +376,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          MaterializedViewParserExtension(MaterializedViewParserExtension::ParseAlterFunction,
 	                                                          MaterializedViewParserExtension::PlanAlterFunction));
 	PlannerExtension mv_lifecycle;
+	mv_lifecycle.pre_bind_function = RetainPublicationSnapshotsBeforeExpiry;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
 	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
