@@ -213,7 +213,7 @@ void VerifyExpiryRetainsPublications(ClientContext &context, LogicalOperator &pl
 			throw CatalogException("%s would expire snapshot %lld of DuckLake catalog '%s', which an OpenIVM "
 			                       "materialized view publishes. Call it as CALL %s('%s', ...) with constant "
 			                       "arguments, which retains the snapshots materialized views read.",
-			                       EXPIRE_SNAPSHOTS_FUNCTION, (long long)id, catalog, EXPIRE_SNAPSHOTS_FUNCTION,
+			                       EXPIRE_SNAPSHOTS_FUNCTION, id, catalog, EXPIRE_SNAPSHOTS_FUNCTION,
 			                       catalog);
 		}
 	}
