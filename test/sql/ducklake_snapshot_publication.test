@@ -50,6 +50,14 @@ UNION ALL
 SELECT 'copied', count(*) FROM ((SELECT * FROM dl.copied EXCEPT ALL SELECT k, COUNT(*) FROM dl.src GROUP BY k)
   UNION ALL (SELECT k, COUNT(*) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.copied));
 
+# The defining query of each materialized view, compared as a bag after every refresh.
+statement ok
+CREATE VIEW expected_totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k;
+CREATE VIEW expected_big AS SELECT k, s FROM dl.totals WHERE s > 1000;
+CREATE VIEW expected_having_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k HAVING SUM(v) > 1000;
+CREATE VIEW expected_top_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k ORDER BY s DESC LIMIT 2;
+CREATE VIEW expected_copied AS SELECT k, COUNT(*) AS c FROM dl.src GROUP BY k;
+
 # Every pinned snapshot still exists.
 statement ok
 CREATE VIEW dangling_pins AS
@@ -70,17 +78,47 @@ DELETE FROM dl.src WHERE id BETWEEN 50 AND 54;
 statement ok
 PRAGMA refresh('dl.totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
 statement ok
 PRAGMA refresh('dl.big');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.big EXCEPT ALL FROM expected_big)),
+       (SELECT count(*) FROM (FROM expected_big EXCEPT ALL FROM dl.big));
+----
+0	0
 
 statement ok
 PRAGMA refresh('dl.having_totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.having_totals EXCEPT ALL FROM expected_having_totals)),
+       (SELECT count(*) FROM (FROM expected_having_totals EXCEPT ALL FROM dl.having_totals));
+----
+0	0
+
 statement ok
 PRAGMA refresh('dl.top_totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.top_totals EXCEPT ALL FROM expected_top_totals)),
+       (SELECT count(*) FROM (FROM expected_top_totals EXCEPT ALL FROM dl.top_totals));
+----
+0	0
+
 statement ok
 PRAGMA refresh('dl.copied');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.copied EXCEPT ALL FROM expected_copied)),
+       (SELECT count(*) FROM (FROM expected_copied EXCEPT ALL FROM dl.copied));
+----
+0	0
 
 query TI
 SELECT * FROM mismatches WHERE n <> 0;
@@ -103,6 +141,12 @@ INSERT INTO dl.src VALUES (102, 2, 5000);
 statement ok
 PRAGMA refresh('dl.totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
 statement ok
 RESET openivm_cascade_refresh;
 
@@ -120,8 +164,20 @@ DELETE FROM dl.src WHERE k = 3;
 statement ok
 PRAGMA refresh('dl.totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
 statement ok
 PRAGMA refresh('dl.big');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.big EXCEPT ALL FROM expected_big)),
+       (SELECT count(*) FROM (FROM expected_big EXCEPT ALL FROM dl.big));
+----
+0	0
 
 statement ok
 RESET openivm_refresh_mode;
@@ -139,6 +195,12 @@ BEGIN;
 
 statement ok
 PRAGMA refresh('dl.totals');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
 
 query TI
 SELECT * FROM mismatches WHERE n <> 0 AND mv = 'totals';
@@ -176,12 +238,24 @@ SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT * FROM before_r
 statement ok
 PRAGMA refresh('dl.totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
 query TI
 SELECT * FROM mismatches WHERE n <> 0 AND mv = 'totals';
 ----
 
 statement ok
 PRAGMA refresh('dl.big');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.big EXCEPT ALL FROM expected_big)),
+       (SELECT count(*) FROM (FROM expected_big EXCEPT ALL FROM dl.big));
+----
+0	0
 
 query TI
 SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
@@ -236,6 +310,36 @@ PRAGMA refresh('dl.having_totals');
 PRAGMA refresh('dl.top_totals');
 PRAGMA refresh('dl.copied');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.big EXCEPT ALL FROM expected_big)),
+       (SELECT count(*) FROM (FROM expected_big EXCEPT ALL FROM dl.big));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.having_totals EXCEPT ALL FROM expected_having_totals)),
+       (SELECT count(*) FROM (FROM expected_having_totals EXCEPT ALL FROM dl.having_totals));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.top_totals EXCEPT ALL FROM expected_top_totals)),
+       (SELECT count(*) FROM (FROM expected_top_totals EXCEPT ALL FROM dl.top_totals));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.copied EXCEPT ALL FROM expected_copied)),
+       (SELECT count(*) FROM (FROM expected_copied EXCEPT ALL FROM dl.copied));
+----
+0	0
+
 query TI
 SELECT * FROM mismatches WHERE n <> 0;
 ----
@@ -253,6 +357,36 @@ PRAGMA refresh('dl.big');
 PRAGMA refresh('dl.having_totals');
 PRAGMA refresh('dl.top_totals');
 PRAGMA refresh('dl.copied');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.big EXCEPT ALL FROM expected_big)),
+       (SELECT count(*) FROM (FROM expected_big EXCEPT ALL FROM dl.big));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.having_totals EXCEPT ALL FROM expected_having_totals)),
+       (SELECT count(*) FROM (FROM expected_having_totals EXCEPT ALL FROM dl.having_totals));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.top_totals EXCEPT ALL FROM expected_top_totals)),
+       (SELECT count(*) FROM (FROM expected_top_totals EXCEPT ALL FROM dl.top_totals));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.copied EXCEPT ALL FROM expected_copied)),
+       (SELECT count(*) FROM (FROM expected_copied EXCEPT ALL FROM dl.copied));
+----
+0	0
 
 statement ok
 INSERT INTO dl.other VALUES (3);
@@ -289,6 +423,12 @@ BEGIN;
 statement ok
 PRAGMA refresh('dl.totals');
 
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
+
 statement ok
 CHECKPOINT dl;
 
@@ -302,6 +442,12 @@ SELECT n FROM dangling_pins;
 
 statement ok
 PRAGMA refresh('dl.big');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.big EXCEPT ALL FROM expected_big)),
+       (SELECT count(*) FROM (FROM expected_big EXCEPT ALL FROM dl.big));
+----
+0	0
 
 query TI
 SELECT * FROM mismatches WHERE n <> 0 AND mv IN ('totals', 'big');
@@ -324,6 +470,12 @@ INSERT INTO dl.src VALUES (109, 1, 1000);
 
 statement ok
 PRAGMA refresh('dl.totals');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.totals EXCEPT ALL FROM expected_totals)),
+       (SELECT count(*) FROM (FROM expected_totals EXCEPT ALL FROM dl.totals));
+----
+0	0
 
 statement ok
 INSERT INTO dl.other VALUES (5);

@@ -94,6 +94,10 @@ CREATE VIEW star_expected AS
     LEFT JOIN d4 ON f.k4 = d4.k
     LEFT JOIN d5 ON f.k5 = d5.k;
 
+statement ok
+CREATE VIEW star_totals_expected AS
+    SELECT v1, count(*) AS n, sum(amount) AS total FROM star_expected GROUP BY v1;
+
 # Batch 1 changes four inputs: the fact, a first match (d1), a lost match (d2) and an updated value (d3).
 statement ok
 INSERT INTO d1 VALUES (91, 'd1_late');
@@ -116,17 +120,35 @@ DELETE FROM fact WHERE id = 3;
 statement ok
 PRAGMA refresh('star_nterm');
 
+query II
+SELECT (SELECT count(*) FROM (FROM star_nterm EXCEPT ALL FROM star_expected)),
+       (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_nterm));
+----
+0	0
+
 statement ok
 SET openivm_regular_nterm=false;
 
 statement ok
 PRAGMA refresh('star_incex');
 
+query II
+SELECT (SELECT count(*) FROM (FROM star_incex EXCEPT ALL FROM star_expected)),
+       (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_incex));
+----
+0	0
+
 statement ok
 SET openivm_regular_nterm=true;
 
 statement ok
 PRAGMA refresh('star_totals');
+
+query II
+SELECT (SELECT count(*) FROM (FROM star_totals EXCEPT ALL FROM star_totals_expected)),
+       (SELECT count(*) FROM (FROM star_totals_expected EXCEPT ALL FROM star_totals));
+----
+0	0
 
 query I
 SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_nterm)) +
@@ -186,17 +208,35 @@ DELETE FROM d5 WHERE v = 'd5b_dup';
 statement ok
 PRAGMA refresh('star_nterm');
 
+query II
+SELECT (SELECT count(*) FROM (FROM star_nterm EXCEPT ALL FROM star_expected)),
+       (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_nterm));
+----
+0	0
+
 statement ok
 SET openivm_regular_nterm=false;
 
 statement ok
 PRAGMA refresh('star_incex');
 
+query II
+SELECT (SELECT count(*) FROM (FROM star_incex EXCEPT ALL FROM star_expected)),
+       (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_incex));
+----
+0	0
+
 statement ok
 SET openivm_regular_nterm=true;
 
 statement ok
 PRAGMA refresh('star_totals');
+
+query II
+SELECT (SELECT count(*) FROM (FROM star_totals EXCEPT ALL FROM star_totals_expected)),
+       (SELECT count(*) FROM (FROM star_totals_expected EXCEPT ALL FROM star_totals));
+----
+0	0
 
 query I
 SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_nterm)) +
@@ -235,11 +275,29 @@ UPDATE d5 SET v = 'd5a_upd' WHERE k = 15;
 statement ok
 PRAGMA refresh('star_nterm');
 
+query II
+SELECT (SELECT count(*) FROM (FROM star_nterm EXCEPT ALL FROM star_expected)),
+       (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_nterm));
+----
+0	0
+
 statement ok
 PRAGMA refresh('star_incex');
 
+query II
+SELECT (SELECT count(*) FROM (FROM star_incex EXCEPT ALL FROM star_expected)),
+       (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_incex));
+----
+0	0
+
 statement ok
 PRAGMA refresh('star_totals');
+
+query II
+SELECT (SELECT count(*) FROM (FROM star_totals EXCEPT ALL FROM star_totals_expected)),
+       (SELECT count(*) FROM (FROM star_totals_expected EXCEPT ALL FROM star_totals));
+----
+0	0
 
 query I
 SELECT (SELECT count(*) FROM (SELECT * FROM star_expected EXCEPT ALL SELECT * FROM star_nterm)) +
@@ -346,11 +404,23 @@ DELETE FROM products WHERE p_id = 100;
 statement ok
 PRAGMA refresh('chain_nterm');
 
+query II
+SELECT (SELECT count(*) FROM (FROM chain_nterm EXCEPT ALL FROM chain_expected)),
+       (SELECT count(*) FROM (FROM chain_expected EXCEPT ALL FROM chain_nterm));
+----
+0	0
+
 statement ok
 SET openivm_regular_nterm=false;
 
 statement ok
 PRAGMA refresh('chain_incex');
+
+query II
+SELECT (SELECT count(*) FROM (FROM chain_incex EXCEPT ALL FROM chain_expected)),
+       (SELECT count(*) FROM (FROM chain_expected EXCEPT ALL FROM chain_incex));
+----
+0	0
 
 statement ok
 SET openivm_regular_nterm=true;
@@ -392,11 +462,23 @@ INSERT INTO products VALUES (104, 13, true);
 statement ok
 PRAGMA refresh('chain_nterm');
 
+query II
+SELECT (SELECT count(*) FROM (FROM chain_nterm EXCEPT ALL FROM chain_expected)),
+       (SELECT count(*) FROM (FROM chain_expected EXCEPT ALL FROM chain_nterm));
+----
+0	0
+
 statement ok
 SET openivm_regular_nterm=false;
 
 statement ok
 PRAGMA refresh('chain_incex');
+
+query II
+SELECT (SELECT count(*) FROM (FROM chain_incex EXCEPT ALL FROM chain_expected)),
+       (SELECT count(*) FROM (FROM chain_expected EXCEPT ALL FROM chain_incex));
+----
+0	0
 
 statement ok
 SET openivm_regular_nterm=true;
