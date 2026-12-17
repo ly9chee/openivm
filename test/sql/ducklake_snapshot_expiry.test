@@ -323,3 +323,39 @@ query II
 SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
 ----
 4950	8950
+
+# A call with parameters is left to the planner, which supplies their values (a variable of the same name only
+# when the caller supplies none), and is refused if it would expire a pinned snapshot. The prepared form is in
+# source_delta_publication_test.
+statement ok
+INSERT INTO dl.other VALUES (12);
+
+statement ok
+INSERT INTO dl.other VALUES (13);
+
+statement ok
+CREATE OR REPLACE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+statement ok
+SET VARIABLE preview = false;
+
+statement error
+CALL system.main.ducklake_expire_snapshots('dl', older_than => now(), dry_run => $preview);
+----
+which an OpenIVM materialized view publishes
+
+statement ok
+SET VARIABLE preview = true;
+
+statement ok
+CALL system.main.ducklake_expire_snapshots('dl', older_than => now(), dry_run => $preview);
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) = n FROM snapshots_before;
+----
+true
+
+query I
+SELECT n FROM dangling_pins;
+----
+0

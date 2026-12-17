@@ -17,6 +17,7 @@
 #include "rules/column_hider.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <thread>
@@ -1160,6 +1161,58 @@ static void TestPublicationPinsOfDetachedCatalogs() {
 	require_count(1, "A detached attachment kept its pins after its reservation was released");
 }
 
+static idx_t SnapshotCount(Connection &con) {
+	auto result = SqlUtils::QueryOrThrow(con, "SELECT count(*) FROM dl.snapshots()", "Could not count snapshots: %s");
+	return result->Collection().GetValue(0, 0).GetValue<idx_t>();
+}
+
+// A prepared ducklake_expire_snapshots call takes its parameter values from the caller, never from a variable of
+// the same name, and is refused when those values would expire a pinned snapshot.
+static void TestPreparedExpiryParameters(const string &path, const string &repository) {
+	std::cerr << "CASE prepared snapshot expiry uses the caller's parameter values" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	// A directory of its own, as the SQL tests use: the user's may hold DuckLake from another origin.
+	auto install = con.Query("SET extension_directory = " + Value(path + "_extensions").ToSQLString() +
+	                         "; INSTALL ducklake FROM " + Value(repository).ToSQLString() + "; LOAD ducklake;");
+	if (install->HasError()) {
+		std::cerr << "SKIP: no DuckLake extension under " << repository << ": " << install->GetError() << std::endl;
+		return;
+	}
+	Execute(con, "SET openivm_disable_daemon=true; ATTACH " + Value("ducklake:" + path + ".ducklake").ToSQLString() +
+	                 " AS dl (DATA_PATH " + Value(path + "_files").ToSQLString() + ");");
+	Execute(con, "CREATE TABLE dl.src(k INTEGER, v INTEGER); INSERT INTO dl.src SELECT i % 5, i FROM range(100) t(i);");
+	Execute(con, "CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
+	Execute(con, "CREATE TABLE dl.other(x INTEGER); INSERT INTO dl.other VALUES (1); INSERT INTO dl.other VALUES (2);");
+	auto before = SnapshotCount(con);
+	Execute(con, "SET VARIABLE preview = false;");
+	auto prepared = con.Prepare("CALL ducklake_expire_snapshots('dl', older_than => now(), dry_run => $preview)");
+	if (prepared->HasError()) {
+		throw InvalidInputException("Could not prepare the expiry call: %s", prepared->GetError());
+	}
+	identifier_map_t<BoundParameterData> values;
+	values[Identifier("preview")] = BoundParameterData(Value::BOOLEAN(true));
+	auto dry_run = prepared->Execute(values);
+	if (dry_run->HasError()) {
+		throw InvalidInputException("The prepared dry run failed: %s", dry_run->GetError());
+	}
+	if (SnapshotCount(con) != before) {
+		throw InvalidInputException("A prepared dry run expired snapshots: it read a variable for its parameter");
+	}
+	values[Identifier("preview")] = BoundParameterData(Value::BOOLEAN(false));
+	auto expiry = prepared->Execute(values);
+	if (!expiry->HasError() ||
+	    expiry->GetError().find("which an OpenIVM materialized view publishes") == string::npos) {
+		throw InvalidInputException("A prepared expiry of a pinned snapshot was not refused: %s",
+		                            expiry->HasError() ? expiry->GetError() : string("it succeeded"));
+	}
+	if (SnapshotCount(con) != before) {
+		throw InvalidInputException("A refused prepared expiry removed snapshots");
+	}
+	CheckBag(con, "SELECT * FROM dl.totals", "SELECT k, SUM(v) FROM dl.src GROUP BY k",
+	         "A prepared expiry removed the snapshot a publication reads");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		std::cerr << "Usage: source_delta_publication_test <fresh-database-path>" << std::endl;
@@ -1167,6 +1220,15 @@ int main(int argc, char **argv) {
 	}
 	try {
 		TestPublicationPinsOfDetachedCatalogs();
+		// The DuckLake extension of this build, as the SQL tests install it: from the build's repository, by
+		// its absolute path.
+		char *binary = realpath(argv[0], nullptr);
+		auto build_directory = string(binary ? binary : argv[0]);
+		free(binary);
+		for (idx_t level = 0; level < 3; level++) {
+			build_directory = build_directory.substr(0, build_directory.find_last_of('/'));
+		}
+		TestPreparedExpiryParameters(string(argv[1]) + ".prepared-expiry", build_directory + "/repository");
 		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);
 		TestSharedMetadataUpgrade(false, true);

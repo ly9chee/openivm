@@ -318,8 +318,8 @@ refresh has chosen for its next pin is kept too, before the view moves to it. Fi
 and compaction keep the files a retained snapshot reads. Each refresh moves the
 pin forward, so a retained snapshot is released by the next refresh and the
 expiry after it. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
-`ducklake_expire_snapshots` or a call with a computed catalog name, is refused if
-it would remove a pinned snapshot. OpenIVM reads the pins from the attachment's
+`ducklake_expire_snapshots`, a call with a computed catalog name or a call with
+parameters, is refused if it would remove a pinned snapshot. OpenIVM reads the pins from the attachment's
 catalog, also for a lake attached `HIDDEN`, and the call fails if another
 connection detaches the lake or attaches another one under its name while the
 call selects its snapshots. A dry run (`dry_run => true`) lists the snapshots the

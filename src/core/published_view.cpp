@@ -320,8 +320,8 @@ static ExpirySelection SelectExpiredSnapshots(ClientContext &context, const Boun
 	                           "SELECT snapshot_id FROM " + string(EXPIRE_SNAPSHOTS_CALL) + "(" +
 	                               Value(expiry.catalog).ToSQLString() + expiry.options + ", dry_run => true)",
 	                           "Could not list the snapshots DuckLake would expire: %s");
-	for (idx_t row = 0; row < selected->RowCount(); row++) {
-		result.selected.push_back(selected->Collection().GetValue(0, row).GetValue<int64_t>());
+	for (auto &row : selected->Collection().Rows()) {
+		result.selected.push_back(row.GetValue(0).GetValue<int64_t>());
 	}
 	con.Commit();
 	if (result.selected.empty()) {
@@ -372,10 +372,15 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	if (!call.function || !IsExpireSnapshotsCall(input.context, *call.function)) {
 		return;
 	}
+	// A call with parameters keeps its form: their values are the planner's to supply, and a binder of its own
+	// could resolve one from a variable of the same name instead. The post-bind check refuses it if it would
+	// expire a pinned snapshot.
+	if (!statement.named_param_map.empty()) {
+		return;
+	}
 	// Bind a copy in the caller's transaction and session, as the call itself binds: its arguments can read
 	// them (getvariable, the transaction's now(), a cutoff without a zone). A call that does not bind here
-	// keeps its form: the binder reports the error, or, for a prepared call, the post-bind check refuses it
-	// if it would expire a pinned snapshot.
+	// keeps its form, and the binder reports the error.
 	unique_ptr<BoundExpiry> expiry;
 	try {
 		auto binder = Binder::CreateBinder(input.context);
