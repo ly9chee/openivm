@@ -696,16 +696,23 @@ class PlanningHelperState : public ClientContextState {};
 
 shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const string &view_name) {
 	view_record.reset();
-	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large.
-	auto result =
-	    con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), (SELECT list(d ORDER BY d.table_name) FROM " +
-	              string(openivm::DELTA_TABLES_TABLE) + " d WHERE " + ViewKeyPredicate(view_name, "d.view_name") +
-	              ") AS " + RECORD_DELTAS_COLUMN + " FROM " + string(openivm::VIEWS_TABLE) + " v WHERE " +
-	              ViewKeyPredicate(view_name, "v.view_name"));
-	if (result->HasError() || result->RowCount() != 1) {
-		// Per-column reads report the specific error, or the missing view.
-		OPENIVM_DEBUG_PRINT("[METADATA] No view record for %s: %s\n", view_name.c_str(),
-		                    result->HasError() ? result->GetError().c_str() : "not registered");
+	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large. The
+	// aggregate is named in the system catalog: a macro of that name in a schema of the search path would
+	// otherwise bind instead.
+	auto deltas_sql = "(SELECT system.main.list(d ORDER BY d.table_name) FROM " + string(openivm::DELTA_TABLES_TABLE) +
+	                  " d WHERE " + ViewKeyPredicate(view_name, "d.view_name") + ")";
+	auto result = con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), " + deltas_sql + " AS " +
+	                        RECORD_DELTAS_COLUMN + " FROM " + string(openivm::VIEWS_TABLE) + " v WHERE " +
+	                        ViewKeyPredicate(view_name, "v.view_name"));
+	if (result->HasError()) {
+		// Callers check the record's sources (interrupted parents, hooks); an unreadable record must not read as one
+		// without sources.
+		throw InvalidInputException("Could not read IVM metadata for materialized view '%s': %s",
+		                            KeyDisplayName(view_name), result->GetError());
+	}
+	if (result->RowCount() != 1) {
+		// Per-column reads report the missing view.
+		OPENIVM_DEBUG_PRINT("[METADATA] No view record for %s: not registered\n", view_name.c_str());
 		return nullptr;
 	}
 	auto record = make_shared_ptr<ViewRecord>();
@@ -1505,7 +1512,7 @@ bool RefreshMetadata::HasSourceDeltaConsumers(Connection &con, const DeltaSource
                                               const unordered_map<string, string> &excluded_consumers) {
 	auto matches = [&](Connection &reader, const MetadataLocation &location, const string &target) {
 		auto table = location.Table(openivm::DELTA_TABLES_TABLE);
-		auto query = "SELECT count(*) FROM " + target + " WHERE " +
+		auto query = "SELECT system.main.count(*) FROM " + target + " WHERE " +
 		             SourcePredicate(source.table_name, source.catalog_name, source.schema_name, location.catalog,
 		                             DEFAULT_SCHEMA);
 		auto consumers = excluded_consumers.find(table);
@@ -1765,11 +1772,12 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	// the four conditions can't be hashed, and compares every view with every source row (#358).
 	auto edges = SqlUtils::QueryOrThrow(
 	    con,
-	    "SELECT DISTINCT p.view_name, d.view_name FROM (SELECT *, unnest(['" + string(openivm::DELTA_PREFIX) +
-	        "' || view_name, '" + string(openivm::DATA_TABLE_PREFIX) + "' || view_name, '" +
-	        string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name, '" + string(openivm::DELTA_PREFIX) +
-	        string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name]) AS openivm_owned_table FROM " +
-	        string(openivm::VIEWS_TABLE) + ") p JOIN " + string(openivm::DELTA_TABLES_TABLE) +
+	    "SELECT DISTINCT p.view_name, d.view_name FROM (SELECT *, system.main.unnest(['" +
+	        string(openivm::DELTA_PREFIX) + "' || view_name, '" + string(openivm::DATA_TABLE_PREFIX) +
+	        "' || view_name, '" + string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name, '" +
+	        string(openivm::DELTA_PREFIX) + string(openivm::VISIBLE_TABLE_PREFIX) +
+	        "' || view_name]) AS openivm_owned_table FROM " + string(openivm::VIEWS_TABLE) + ") p JOIN " +
+	        string(openivm::DELTA_TABLES_TABLE) +
 	        " d ON d.table_name = p.openivm_owned_table"
 	        " AND (d.source_catalog IS NULL OR p.view_catalog IS NULL OR " +
 	        SqlUtils::IdentifierEqualsSQL("d.source_catalog", "p.view_catalog") + ")" +

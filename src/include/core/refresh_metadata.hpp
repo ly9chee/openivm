@@ -63,7 +63,7 @@ public:
 	}
 
 	// Reads `view_name`'s record through this connection and serves later reads of that view from it.
-	// Returns null (reads keep going to SQL) when the view is not registered or the record is unreadable.
+	// Returns null (reads keep going to SQL) when the view is not registered; throws when the read fails.
 	shared_ptr<const ViewRecord> LoadView(const string &view_name);
 	// Serve reads of the record's view from `record` (read earlier in the same refresh); null clears it.
 	void UseView(shared_ptr<const ViewRecord> record);

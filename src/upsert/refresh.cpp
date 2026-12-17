@@ -417,7 +417,8 @@ public:
 				return connection.Query(statement);
 			}
 		}
-		auto settings = connection.Query("SELECT list([name, value] ORDER BY name) FROM duckdb_settings()");
+		auto settings =
+		    connection.Query("SELECT system.main.list([name, value] ORDER BY name) FROM system.main.duckdb_settings()");
 		if (settings->HasError()) {
 			return std::move(settings);
 		}
@@ -1981,7 +1982,7 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 	    con.Query("SELECT view_name, view_catalog, view_schema, view_sql_name, sql_string, creation_search_path, "
 	              "creation_timezone FROM " +
 	                  metadata_location.Table(openivm::VIEWS_TABLE) +
-	                  " WHERE view_name COLLATE \"binary\" IN (SELECT unnest($1::VARCHAR[]))",
+	                  " WHERE view_name COLLATE \"binary\" IN (SELECT system.main.unnest($1::VARCHAR[]))",
 	              Value::LIST(LogicalType::VARCHAR, std::move(keys)));
 	unordered_map<string, PipelineBinding> bindings;
 	if (!rows->HasError()) {
