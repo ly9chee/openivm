@@ -33,6 +33,17 @@ CREATE MATERIALIZED VIEW sbil_agg AS SELECT d, count(*) AS n FROM sbil_src GROUP
 statement ok
 CREATE MATERIALIZED VIEW sbil_nested AS SELECT DISTINCT k, st FROM sbil_src;
 
+# A grouped view over a maintained DISTINCT selection loads from that selection.
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sbil_sel AS
+SELECT [g::DOUBLE] AS k, SUM(id) AS s FROM (SELECT DISTINCT g, id FROM sbil_src ORDER BY g, id LIMIT 10) d GROUP BY [g::DOUBLE];
+
+statement ok
+RESET openivm_distinct_aux_state;
+
 # A view without zero-sign state keeps its query as rendered at creation.
 statement ok
 CREATE MATERIALIZED VIEW sbil_plain AS SELECT DISTINCT id, g FROM sbil_src;
@@ -60,6 +71,12 @@ sbil_dist	true	true	true	false
 sbil_dwin	true	true	true	false
 sbil_nested	true	false	true	false
 sbil_plain	true	false	false	true
+sbil_sel	true	false	true	false
+
+query I
+SELECT regexp_matches(query, 'FROM\s+\S+_selected\b') FROM sbil_initial_load WHERE view = 'sbil_sel';
+----
+true
 
 # The data table bound from that query has every hidden column of the stored query.
 query TTT
@@ -78,9 +95,13 @@ sbil_nested	openivm_group_neg_zero_count_1	BIGINT
 sbil_nested	openivm_group_pos_zero_count_0	BIGINT
 sbil_nested	openivm_group_pos_zero_count_1	BIGINT
 sbil_plain	openivm_distinct_count	BIGINT
+sbil_sel	openivm_count_star	BIGINT
+sbil_sel	openivm_group_neg_zero_count_0	BIGINT
+sbil_sel	openivm_group_pos_zero_count_0	BIGINT
+sbil_sel	openivm_nonnull_sum_count_1	BIGINT
 
 # The Spark programs of these views compile and carry no DuckDB-only state either.
-foreach view agg dist dwin nested plain
+foreach view agg dist dwin nested plain sel
 
 query I
 SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, 'openivm_neg_sign|openivm_zero_'))

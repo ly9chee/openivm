@@ -318,9 +318,10 @@ Users who opt in must also serialize snapshot expiry, `DETACH`/`ATTACH` of the
 lake, and refreshes or creation of these views; OpenIVM does not coordinate them.
 While a parent's refresh is interrupted, for example after its maintenance commit
 and before it moved its pin, refreshing a child and creating a view over the
-parent fail with `Refresh '<parent>' first`. Refresh the parent, then the
-children; a refusal after a child's `before` hook has run leaves that hook's
-effects, as any failed refresh does.
+parent fail with `Refresh '<parent>' first`, before any refresh hook of the child
+runs. Refresh the parent, then the children. `CREATE MATERIALIZED VIEW` over a
+snapshot-published view, and refreshing a native child of one, are not supported
+inside an explicit transaction, whose snapshot can predate the parent's state.
 
 ## Limitations
 

@@ -450,6 +450,10 @@ SELECT id, v FROM mv_zone_table ORDER BY ALL;
 2	20
 3	30
 
+# The cost estimate binds the definition as the refresh does.
+statement ok
+PRAGMA refresh_cost('mv_zone_table');
+
 query T
 SELECT current_setting('TimeZone');
 ----

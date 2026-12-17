@@ -883,6 +883,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
 			// parent has not published, and its recovery would not repeat them for this view.
 			auto parent = PublishedSourceViewName(source.table_name);
+			if (!context.transaction.IsAutoCommit()) {
+				// The check below reads the parent's current state, which a transaction's older snapshot may predate.
+				throw NotImplementedException("CREATE MATERIALIZED VIEW over the snapshot-published materialized view "
+				                              "'%s' is not supported inside an explicit transaction",
+				                              RefreshMetadata::KeyDisplayName(parent));
+			}
 			Connection parent_con(*context.db);
 			// A source view registers with its own catalog, which can be another registry than this view's.
 			auto parent_location = StringUtil::CIEquals(source.catalog_name, internal_target_catalog)
@@ -2170,18 +2176,29 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		                  BuildSemiAntiDataRowsSQL(get_aux_state_target(meta.aux_table), meta));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
+		const bool selected_distinct = view_model.HasDistinctAux() && !view_model.distinct_aux.representative_input &&
+		                               view_model.distinct_aux.sign_columns.empty() &&
+		                               !view_model.distinct_aux.SelectionTable().empty();
+		// The bridge runs this query on Spark, which has no openivm_neg_sign.
+		string spark_query;
 		if (spark_schema_only) {
-			// The bridge runs this query on Spark, which has no openivm_neg_sign.
-			initial_query = SparkBridgeInitialLoadSQL(context, initial_query);
+			spark_query = SparkBridgeInitialLoadSQL(
+			    context, initial_query,
+			    selected_distinct ? view_model.distinct_aux.selected_input_columns : vector<string>(), output_names);
+		}
+		if (!spark_query.empty() && !selected_distinct) {
+			initial_query = spark_query;
 		}
 		if (view_model.HasDistinctAux() &&
 		    (view_model.distinct_aux.representative_input || !view_model.distinct_aux.sign_columns.empty())) {
 			const auto &meta = view_model.distinct_aux;
 			initial_query = UseDistinctRepresentatives(initial_query, meta, get_aux_state_target(meta.aux_table));
-		} else if (view_model.HasDistinctAux() && !view_model.distinct_aux.SelectionTable().empty()) {
+		} else if (selected_distinct) {
 			const auto &meta = view_model.distinct_aux;
-			initial_query = SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected",
-			                                                 get_aux_state_target(meta.SelectionTable()));
+			// Without its trailing ';', which would end a schema-only CTAS before WITH NO DATA.
+			initial_query = SqlUtils::ReplaceTableReferences(
+			    SqlUtils::StripTrailingSemicolon(spark_query.empty() ? meta.selected_view_sql : spark_query),
+			    "openivm_distinct_selected", get_aux_state_target(meta.SelectionTable()));
 		}
 		if (share_native_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Shared native publication storage for %s\n", view_name.c_str());

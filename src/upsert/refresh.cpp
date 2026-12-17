@@ -66,11 +66,12 @@ static string DisplayViewName(RefreshMetadata &metadata, const string &view_sche
 // A child of a snapshot-published view reads its parent's maintenance table history. A parent refresh
 // interrupted after its maintenance commit has not moved its pin yet; consuming that history would advance the
 // child past changes its parent does not publish, and the parent's recovery would not repeat them. Refuse the
-// refresh until the parent has recovered. `views_table` is the registry holding the child; a source view
-// registers with its own catalog, which can be another registry.
+// refresh until the parent has recovered. The parent's state is read as committed now: a program that reads the
+// sources in the caller's explicit transaction, whose snapshot may predate it, is refused. `views_table` is the
+// registry holding the child; a source view registers with its own catalog, which can be another registry.
 static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &con, const RefreshTarget &target,
                                             const RefreshMetadata::ViewRecord &record, const string &views_table,
-                                            const string &display_name) {
+                                            const string &display_name, bool caller_program = false) {
 	for (auto &source : record.deltas) {
 		auto table = source.find("table_name");
 		if (table == source.end() || table->second.IsNull() ||
@@ -78,6 +79,16 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 			continue;
 		}
 		auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
+		auto location = ResolveDuckLakeSourceLocation(con, target, table->second.ToString());
+		if (!IsSnapshotPublication(*con.context, location.catalog_name, location.schema_name, parent)) {
+			continue;
+		}
+		auto parent_name = RefreshMetadata::KeyDisplayName(parent);
+		if (caller_program && !context.transaction.IsAutoCommit()) {
+			throw NotImplementedException("Refreshing materialized view '%s' over the snapshot-published materialized "
+			                              "view '%s' is not supported inside an explicit transaction",
+			                              display_name, parent_name);
+		}
 		auto catalog = source.find("source_catalog");
 		const bool same_registry = catalog == source.end() || catalog->second.IsNull() ||
 		                           StringUtil::CIEquals(catalog->second.ToString(), target.view_catalog_name);
@@ -89,15 +100,10 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 		                                    "SELECT 1 FROM " + parent_views_table + " WHERE " +
 		                                        RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
 		                                    "Could not read the refresh state of the source of '%s': %s", display_name);
-		if (state->RowCount() == 0) {
-			continue;
-		}
-		auto location = ResolveDuckLakeSourceLocation(con, target, table->second.ToString());
-		if (IsSnapshotPublication(*con.context, location.catalog_name, location.schema_name, parent)) {
+		if (state->RowCount() != 0) {
 			throw CatalogException("Cannot refresh materialized view '%s': its source materialized view '%s' has an "
 			                       "interrupted refresh. Refresh '%s' first",
-			                       display_name, RefreshMetadata::KeyDisplayName(parent),
-			                       RefreshMetadata::KeyDisplayName(parent));
+			                       display_name, parent_name, parent_name);
 		}
 	}
 }
@@ -1668,6 +1674,13 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	};
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
+	if (has_refresh_hook) {
+		// Before any hook runs or is staged. RefreshViewAttempt repeats the check after it pins the sources.
+		auto view_record = RefreshMetadata(con).LoadView(view_name);
+		if (view_record) {
+			RequireRecoveredSnapshotSources(context, con, target, *view_record, openivm::VIEWS_TABLE, display_name());
+		}
+	}
 
 	bool pending_after_hook = false;
 	bool staged_after_hook = hook_mode == "after" && has_refresh_hook &&
@@ -2078,6 +2091,10 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
+	if (view_record) {
+		RequireRecoveredSnapshotSources(context, metadata_con, target, *view_record, openivm::VIEWS_TABLE,
+		                                DisplayViewName(metadata, view_schema_name, view_name), true);
+	}
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	creation_search_path = metadata.GetCreationSearchPath(view_name);
 	creation_timezone = metadata.GetCreationTimeZone(view_name);
@@ -2350,19 +2367,17 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 
 	bool hook_before = false; // shapes read now hold only for nodes before any hook
 	MaterializedViewNames view_names;
-	// Only a DuckLake view publishes through a snapshot.
-	const bool ducklake_attached = !MetadataLocator::AttachedCatalogs(*context.db, "ducklake").empty();
 	for (auto &entry : ordered_nodes) {
 		auto &node = entry.view_name;
-		// The program reads each source at the caller's snapshot, like the pin of an autocommit refresh.
-		auto view_record = ducklake_attached ? RefreshMetadata(metadata_con).LoadView(node) : nullptr;
-		if (view_record) {
-			RequireRecoveredSnapshotSources(context, metadata_con, entry, *view_record, openivm::VIEWS_TABLE,
-			                                DisplayViewName(metadata, entry.view_schema_name, node));
-		}
 		string hook_sql;
 		string hook_mode;
 		ReadRefreshHook(metadata_con, node, hook_sql, hook_mode);
+		auto view_record = hook_mode == "replace" ? RefreshMetadata(metadata_con).LoadView(node) : nullptr;
+		if (view_record) {
+			// A replaced refresh is not compiled, so check its sources here.
+			RequireRecoveredSnapshotSources(context, metadata_con, entry, *view_record, openivm::VIEWS_TABLE,
+			                                DisplayViewName(metadata, entry.view_schema_name, node), true);
+		}
 		if (!hook_sql.empty() && hook_mode == "before") {
 			program += hook_sql + ";\n";
 			hook_before = true;

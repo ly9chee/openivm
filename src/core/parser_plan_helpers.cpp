@@ -1363,10 +1363,11 @@ static string RenderPlanSQL(ClientContext &context, unique_ptr<LogicalOperator> 
 	return SqlUtils::StripTrailingSemicolon(AstToCteList(*ast, SqlDialect::DUCKDB)->ToQuery(true, columns));
 }
 
-string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query) {
+string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_query,
+                                 const vector<string> &selected_input_columns, const vector<string> &output_columns) {
 	if (!StringUtil::Contains(view_query, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) &&
 	    !StringUtil::Contains(view_query, openivm::NEGATIVE_SIGN_FUNCTION)) {
-		return view_query;
+		return "";
 	}
 	auto statement = SqlUtils::TryParseSelect(view_query);
 	if (!statement) {
@@ -1376,7 +1377,12 @@ string SparkBridgeInitialLoadSQL(ClientContext &context, const string &view_quer
 	planner.CreatePlan(std::move(statement));
 	NeutralizeNestedZeroCounts(*planner.plan, IdentifiersToStrings(planner.names));
 	LowerNegativeSignWitness(context, *planner.plan, SqlDialect::SPARK);
-	return RenderPlanSQL(context, planner.plan, {});
+	if (selected_input_columns.empty()) {
+		return RenderPlanSQL(context, planner.plan, {});
+	}
+	auto ast = LogicalPlanToAst(context, planner.plan, SqlDialect::DUCKDB, {},
+	                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+	return BuildDistinctSelectedViewSQL(*ast, selected_input_columns, output_columns);
 }
 
 // Compress paths as we go, including on long chains of join keys.
