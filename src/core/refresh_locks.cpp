@@ -646,20 +646,32 @@ void TransactionalMVLockState::RecordCleanupAttachment(const string &catalog, op
 	}
 }
 
-optional_idx TransactionalMVLockState::CurrentAttachment(const string &catalog) {
-	auto database = DatabaseManager::Get(owner).GetDatabase(Identifier(catalog));
-	return database ? optional_idx(database->oid) : optional_idx();
-}
-
 void TransactionalMVLockState::DeferDeltaCleanup(vector<string> statements, const AttachmentUse &uses) {
 	if (statements.empty()) {
 		return;
 	}
+	// The statements delete from change tables in the databases the refresh holds, and read the minimum watermark of
+	// their consumers from every metadata registry: those registries must not change either.
+	vector<pair<string, optional_idx>> registries;
+	{
+		Connection con(*owner.db);
+		auto &manager = DatabaseManager::Get(owner);
+		for (auto &table : RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)) {
+			auto parts = SqlUtils::ParseQualifiedIdentifier(table);
+			if (parts.size() == 3 && !uses.Attachment(parts[0]).IsValid()) {
+				auto database = manager.GetDatabase(Identifier(parts[0]));
+				registries.emplace_back(parts[0], database ? optional_idx(database->oid) : optional_idx());
+			}
+		}
+	}
 	lock_guard<mutex> guard(state_lock);
-	// The statements name tables of the databases the refresh holds, and read its metadata.
 	for (auto &attachment : uses.Attachments()) {
 		RecordCleanupAttachment(attachment.first, attachment.second);
 		AddUnique(deferred_cleanup_catalogs, attachment.first);
+	}
+	for (auto &registry : registries) {
+		RecordCleanupAttachment(registry.first, registry.second);
+		AddUnique(deferred_cleanup_catalogs, registry.first);
 	}
 	for (auto &statement : statements) {
 		AddUnique(deferred_delta_cleanup, std::move(statement));
@@ -750,17 +762,15 @@ void TransactionalMVLockState::CleanupUnusedSourceDeltas(ClientContext &context,
 	}
 }
 
-void TransactionalMVLockState::DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source) {
-	// Called while the replacement holds the source's catalog (see AttachmentUse).
-	auto attachment = CurrentAttachment(source.catalog_name);
+void TransactionalMVLockState::DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source,
+                                                             optional_idx attachment) {
 	lock_guard<mutex> guard(state_lock);
 	RecordCleanupAttachment(source.catalog_name, attachment);
 	deferred_source_delta_cleanup.push_back(source);
 }
 
-void TransactionalMVLockState::RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source) {
-	// Called while the CREATE holds the source's catalog, right after it created the change table there.
-	auto attachment = CurrentAttachment(source.catalog_name);
+void TransactionalMVLockState::RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source,
+                                                           optional_idx attachment) {
 	lock_guard<mutex> guard(state_lock);
 	RecordCleanupAttachment(source.catalog_name, attachment);
 	allocated_source_deltas.push_back(source);

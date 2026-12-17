@@ -74,6 +74,9 @@ public:
 	const vector<pair<string, idx_t>> &Attachments() const {
 		return attachments;
 	}
+	// The attachment the current transaction of `context` already reads under `catalog`; invalid if it has not used
+	// the name. Another connection may have attached another database under the name since.
+	static optional_idx TransactionAttachment(ClientContext &context, const string &catalog);
 
 private:
 	DatabaseInstance &db;

@@ -131,6 +131,9 @@ optional_idx AttachmentUse::Add(const string &catalog, optional_idx expected) {
 	}
 	auto attachment = registry->Acquire(db, catalog, operation, expected);
 	if (!attachment.IsValid()) {
+		if (expected.IsValid()) {
+			throw stale();
+		}
 		// Nothing to keep: the operation fails where it reads the name.
 		return optional_idx();
 	}
@@ -160,6 +163,14 @@ void AttachmentUse::Require() const {
 			                       operation, attachment.first);
 		}
 	}
+}
+
+optional_idx AttachmentUse::TransactionAttachment(ClientContext &context, const string &catalog) {
+	if (catalog.empty() || !context.transaction.HasActiveTransaction()) {
+		return optional_idx();
+	}
+	auto database = MetaTransaction::Get(context).GetReferencedDatabase(Identifier(catalog));
+	return database ? optional_idx(database->oid) : optional_idx();
 }
 
 optional_idx AttachmentUse::Attachment(const string &catalog) const {

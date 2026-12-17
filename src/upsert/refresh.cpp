@@ -2622,7 +2622,12 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	// end of the query it runs in. A prepared pragma expands without running: its program then holds nothing.
 	const auto operation = RefreshOperation(parameters, pipeline);
 	AttachmentUse program_uses(*context.db, operation);
-	program_uses.Add(SqlUtils::CurrentDatabase(metadata_con));
+	// The program runs in the caller's transaction, which keeps reading a database it already used under a name even
+	// after another connection attached another one there: the use must be of that database.
+	auto add_program_use = [&](const string &catalog) {
+		program_uses.Add(catalog, AttachmentUse::TransactionAttachment(context, catalog));
+	};
+	add_program_use(SqlUtils::CurrentDatabase(metadata_con));
 
 	// Switch to each view's collation and TimeZone as its statements execute: a hook or concurrent SET GLOBAL may
 	// have moved them.
@@ -2652,10 +2657,10 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		// also serves the program's compilation: nothing writes the metadata before it.
 		RefreshMetadata node_metadata(metadata_con);
 		auto view_record = node_metadata.LoadView(node);
-		program_uses.Add(entry.view_catalog_name);
+		add_program_use(entry.view_catalog_name);
 		if (view_record) {
 			for (auto &source : node_metadata.GetDeltaSources(node, entry.view_catalog_name, entry.view_schema_name)) {
-				program_uses.Add(source.catalog_name);
+				add_program_use(source.catalog_name);
 			}
 		}
 		if (view_record && DeferToInterruptedSources(

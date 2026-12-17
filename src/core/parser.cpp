@@ -2294,9 +2294,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// position. A replacement that changed the table's columns would convert the old rows to the new types (DOUBLE
 		// 1.25 into INTEGER 1), so it is refused before the swap. The staged table has the layout the swap would give.
 		auto columns = [&](const string &table) {
-			return "(SELECT list((column_name, data_type) ORDER BY column_index) FROM system.main.duckdb_columns() "
-			       "WHERE lower(database_name) = lower(" +
-			       Value(internal_target_catalog).ToSQLString() + ") AND lower(schema_name) = lower(" +
+			return "(SELECT system.main.list((column_name, data_type) ORDER BY column_index) FROM "
+			       "system.main.duckdb_columns() WHERE system.main.lower(database_name) = system.main.lower(" +
+			       Value(internal_target_catalog).ToSQLString() +
+			       ") AND system.main.lower(schema_name) = system.main.lower(" +
 			       Value(internal_target_schema).ToSQLString() + ") AND table_name = " + Value(table).ToSQLString() +
 			       ")";
 		};
@@ -2306,8 +2307,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		               "DuckLake materialized view can only be replaced by a query with the same columns. Run DROP "
 		               "MATERIALIZED VIEW " +
 		               quoted_view + " and CREATE it again.";
-		ddl.push_back("SELECT CASE WHEN " + columns(staged_data_table) + " IS DISTINCT FROM " + columns(data_table) +
-		              " THEN system.main.error(" + Value(message).ToSQLString() + ") END");
+		// Either list is NULL when its table is not found: refuse then too.
+		auto staged_columns = columns(staged_data_table);
+		auto existing_columns = columns(data_table);
+		ddl.push_back("SELECT CASE WHEN " + staged_columns + " IS NULL OR " + existing_columns + " IS NULL OR " +
+		              staged_columns + " IS DISTINCT FROM " + existing_columns + " THEN system.main.error(" +
+		              Value(message).ToSQLString() + ") END");
 	}
 	// The snapshot of each DuckLake source catalog the load read, kept in a variable of the program's connection
 	// until the watermarks are written.
@@ -2617,7 +2622,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (allocated) {
 			TransactionalMVLockState::Get(context).RecordSourceDeltaAllocation(
 			    {source_metadata_key(source, SqlUtils::DeltaName(table_name)), "duckdb", source.catalog_name,
-			     source.schema_name, placement.schema_name, placement.table_name});
+			     source.schema_name, placement.schema_name, placement.table_name},
+			    attachment_use.Attachment(source.catalog_name));
 		}
 		if (!context.transaction.IsAutoCommit() &&
 		    (!SqlUtils::TryGetTable(context, source.catalog_name, placement.schema_name, placement.table_name) ||
@@ -2761,7 +2767,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		    !StringUtil::CIEquals(old_source.catalog_name, default_db)) {
 			// DuckDB cannot write two native catalogs in one transaction. Delete an
 			// external orphan only after publication commits; rollback discards it.
-			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(old_source);
+			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(
+			    old_source, attachment_use.Attachment(old_source.catalog_name));
 		} else {
 			source_cleanup_ddl.push_back(std::move(cleanup));
 		}

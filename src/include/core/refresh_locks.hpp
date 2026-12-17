@@ -202,9 +202,11 @@ public:
 	idx_t AddCollationSwitch(string collation, Value search_path = Value(), Value time_zone = Value());
 	//! False when `id` is unknown or already switched back.
 	bool ToggleCollation(idx_t id);
-	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
+	// `attachment` is the database the operation holds under the source's catalog; invalid if it holds none, and then
+	// the change table is not dropped.
+	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source, optional_idx attachment);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
-	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);
+	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source, optional_idx attachment);
 	vector<RefreshMetadata::DeltaSource> TakeSourceDeltaAllocations();
 	// The database each catalog of deferred cleanup held when the cleanup was deferred; invalid when it held none, or
 	// another one for another deferral. Cleanup by name runs only where the name still holds it.
@@ -236,7 +238,6 @@ public:
 
 private:
 	void RecordCleanupAttachment(const string &catalog, optional_idx attachment);
-	optional_idx CurrentAttachment(const string &catalog);
 	void CleanupUnusedSourceDeltas(ClientContext &context, const vector<RefreshMetadata::DeltaSource> &sources,
 	                               vector<string> cleanup, const vector<string> &cleanup_catalogs,
 	                               const CleanupAttachments &attachments);

@@ -286,6 +286,22 @@ CREATE OR REPLACE MATERIALIZED VIEW dl.dv AS SELECT x::INTEGER + 100 AS x FROM d
 ----
 Cannot CREATE OR REPLACE MATERIALIZED VIEW dv: the new query changes the columns
 
+# The check uses the built-in functions, also when a macro of the same name comes first on the search path.
+statement ok
+CREATE SCHEMA app;
+CREATE MACRO app.lower(s) AS NULL::VARCHAR;
+CREATE MACRO app.list(s) AS NULL;
+USE app;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.dv AS SELECT x::INTEGER + 100 AS x FROM dl.d;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW dv: the new query changes the columns
+
+statement ok
+USE memory.main;
+DROP SCHEMA app CASCADE;
+
 # The view keeps its definition, rows and tables, is not marked, and still refreshes.
 query RI
 SELECT (SELECT x FROM dl.dv), (SELECT refresh_in_progress::INTEGER FROM openivm_views WHERE view_sql_name = 'dv');
