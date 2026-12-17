@@ -87,15 +87,13 @@ static idx_t AttachmentId(DatabaseInstance &db, const string &catalog) {
 	return attached->oid;
 }
 
-static unordered_set<idx_t> AttachmentIds(DatabaseInstance &db) {
-	unordered_set<idx_t> result;
-	for (auto &attached : DatabaseManager::Get(db).GetDatabases()) {
-		result.insert(attached->oid);
+PublicationPins::CatalogPins &PublicationPins::Pins(DatabaseInstance &db, idx_t catalog) {
+	// Read the attachments under `lock`: an entry is created under it while its attachment is attached, so one
+	// missing from this read was detached since. A read taken before `lock` could miss a later attachment's entry.
+	unordered_set<idx_t> attached;
+	for (auto &database : DatabaseManager::Get(db).GetDatabases()) {
+		attached.insert(database->oid);
 	}
-	return result;
-}
-
-PublicationPins::CatalogPins &PublicationPins::Pins(const unordered_set<idx_t> &attached, idx_t catalog) {
 	for (auto it = catalogs.begin(); it != catalogs.end();) {
 		if (it->first != catalog && it->second.reserved.empty() && !attached.count(it->first)) {
 			it = catalogs.erase(it);
@@ -112,9 +110,8 @@ idx_t PublicationPins::CatalogCount() {
 }
 
 bool PublicationPins::TryReserve(DatabaseInstance &db, idx_t catalog, int64_t snapshot) {
-	auto attached = AttachmentIds(db);
 	lock_guard<mutex> guard(lock);
-	auto &pins = Pins(attached, catalog);
+	auto &pins = Pins(db, catalog);
 	if (snapshot <= pins.expiring_through) {
 		return false;
 	}
@@ -137,9 +134,8 @@ void PublicationPins::Release(idx_t catalog, int64_t snapshot) {
 
 vector<int64_t> PublicationPins::ReservedBeforeExpiry(DatabaseInstance &db, idx_t catalog,
                                                       const vector<int64_t> &selection) {
-	auto attached = AttachmentIds(db);
 	lock_guard<mutex> guard(lock);
-	auto &pins = Pins(attached, catalog);
+	auto &pins = Pins(db, catalog);
 	for (auto id : selection) {
 		pins.expiring_through = MaxValue<int64_t>(pins.expiring_through, id);
 	}

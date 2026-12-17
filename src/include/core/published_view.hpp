@@ -5,7 +5,6 @@
 #include "duckdb.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/mutex.hpp"
-#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "sql_dialect.hpp"
@@ -62,9 +61,9 @@ private:
 		// The newest snapshot an expiry has selected.
 		int64_t expiring_through = -1;
 	};
-	// The state of `catalog`, after dropping that of detached attachments without reservations. `attached` are
-	// the ids attached when the caller started; `catalog` was one of them.
-	CatalogPins &Pins(const unordered_set<idx_t> &attached, idx_t catalog);
+	// The state of `catalog`, after dropping that of detached attachments without reservations. Called under
+	// `lock`; `catalog` was attached when the caller resolved it.
+	CatalogPins &Pins(DatabaseInstance &db, idx_t catalog);
 	mutex lock;
 	unordered_map<idx_t, CatalogPins> catalogs;
 };
