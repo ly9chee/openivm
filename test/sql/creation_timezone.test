@@ -266,3 +266,72 @@ SELECT count(*) FROM (SELECT account_id, timezone('America/Los_Angeles', ts) FRO
 
 statement ok
 SET TimeZone = 'UTC';
+
+# A projection stored before OpenIVM recorded the TimeZone holds rows of an unknown zone. Becoming incremental
+# rebuilds it under the zone it then records, instead of keeping those rows.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+SET openivm_shared_native_publication = false;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_legacy_tz AS SELECT account_id, ts::TIMESTAMPTZ AS ts_tz FROM tx;
+
+statement ok
+RESET openivm_shared_native_publication;
+
+statement ok
+UPDATE openivm_views
+SET type = 3, reclassification_query = sql_string, classification_version = 'previous', creation_timezone = NULL
+WHERE view_sql_name = 'mv_legacy_tz';
+
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+statement ok
+INSERT INTO tx VALUES (4, '2024-01-01 06:00:00', 110);
+
+statement ok
+PRAGMA refresh('mv_legacy_tz');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_legacy_tz EXCEPT ALL SELECT * FROM local_tz_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM local_tz_expected EXCEPT ALL SELECT * FROM mv_legacy_tz);
+----
+0
+
+query ITT
+SELECT type, classification_version, creation_timezone FROM openivm_views WHERE view_sql_name = 'mv_legacy_tz';
+----
+2	NULL	America/Los_Angeles
+
+# Later refreshes from any session keep the recorded zone.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+INSERT INTO tx VALUES (5, '2024-01-01 07:00:00', 120);
+
+statement ok
+DELETE FROM tx WHERE amt = 110;
+
+statement ok
+PRAGMA refresh('mv_legacy_tz');
+
+query I
+SELECT count(*) FROM (SELECT * FROM mv_legacy_tz EXCEPT ALL SELECT * FROM local_tz_expected);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM local_tz_expected EXCEPT ALL SELECT * FROM mv_legacy_tz);
+----
+0
+
+statement ok
+SET TimeZone = 'UTC';

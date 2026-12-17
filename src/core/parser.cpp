@@ -1408,6 +1408,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    !IncrementalTableNames::IsMaintenanceTable(source.table_name) &&
 			    data.GetColumns().GetColumnNames() == output_names && data.GetTypes() == output_types;
 		}
+		// Rows stored before the view recorded a TimeZone may come from any zone. A projection that is stable
+		// only under the recorded TimeZone is rebuilt, which computes its rows under the zone it then records.
+		if (reuse_storage && pinned_timezone && metadata.GetCreationTimeZone(view_name).IsNull() &&
+		    !BuildCreateMVPlanFacts(plan.get(), current_catalog, false).analysis.incremental_compatible) {
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Rebuilding %s to record its TimeZone\n", view_name.c_str());
+			reuse_storage = false;
+		}
 		if (reuse_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Reclassified %s without replacing storage (type %d)\n", view_name.c_str(),
 			                    int(refresh_type));
