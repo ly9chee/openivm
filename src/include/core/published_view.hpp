@@ -27,7 +27,8 @@ bool SharesNativePublicationStorage(ClientContext &context, const string &catalo
 
 // Coordinates snapshot publication with snapshot expiry in one database. A publication chooses its snapshot
 // before the view pinned to it commits, and an expiry selects snapshots before it removes them, so neither
-// can read the other's choice from the catalog.
+// can read the other's choice from the catalog. A catalog is the attachment's id, not its name: a name
+// attached again can be another lake.
 class PublicationPins : public ObjectCacheEntry {
 public:
 	static string ObjectType() {
@@ -42,11 +43,11 @@ public:
 
 	// Reserves `snapshot` of `catalog` for a publication. Fails when an expiry has selected that snapshot or
 	// a later one: it may remove the snapshot after this call.
-	bool TryReserve(const string &catalog, int64_t snapshot);
-	void Release(const string &catalog, int64_t snapshot);
+	bool TryReserve(idx_t catalog, int64_t snapshot);
+	void Release(idx_t catalog, int64_t snapshot);
 	// The reserved snapshots of `catalog`, for an expiry that selected `selection`. A snapshot reserved after
 	// this call is not in `selection`.
-	vector<int64_t> ReservedBeforeExpiry(const string &catalog, const vector<int64_t> &selection);
+	vector<int64_t> ReservedBeforeExpiry(idx_t catalog, const vector<int64_t> &selection);
 
 private:
 	struct CatalogPins {
@@ -55,7 +56,7 @@ private:
 		int64_t expiring_through = -1;
 	};
 	mutex lock;
-	case_insensitive_map_t<CatalogPins> catalogs;
+	unordered_map<idx_t, CatalogPins> catalogs;
 };
 
 // Keeps the snapshots chosen for publications out of snapshot expiry while it lives. Destroy it after the
@@ -71,7 +72,7 @@ public:
 
 private:
 	shared_ptr<PublicationPins> pins;
-	vector<pair<string, int64_t>> reserved;
+	vector<pair<idx_t, int64_t>> reserved;
 };
 
 // The statement that pins `published` to a snapshot holding the committed maintenance table. `reservation`

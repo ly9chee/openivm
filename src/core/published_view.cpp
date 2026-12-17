@@ -8,6 +8,8 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -75,7 +77,17 @@ static int64_t SingleSnapshotId(Connection &con, const string &sql, const string
 	return result->Collection().GetValue(0, 0).GetValue<int64_t>();
 }
 
-bool PublicationPins::TryReserve(const string &catalog, int64_t snapshot) {
+// A catalog name can be detached and attached again as another lake, whose snapshot ids start over. The
+// attachment's id is never reused in this database.
+static idx_t AttachmentId(DatabaseInstance &db, const string &catalog) {
+	auto attached = DatabaseManager::Get(db).GetDatabase(Identifier(catalog));
+	if (!attached) {
+		throw CatalogException("DuckLake catalog '%s' is not attached", catalog);
+	}
+	return attached->oid;
+}
+
+bool PublicationPins::TryReserve(idx_t catalog, int64_t snapshot) {
 	lock_guard<mutex> guard(lock);
 	auto &pins = catalogs[catalog];
 	if (snapshot <= pins.expiring_through) {
@@ -85,7 +97,7 @@ bool PublicationPins::TryReserve(const string &catalog, int64_t snapshot) {
 	return true;
 }
 
-void PublicationPins::Release(const string &catalog, int64_t snapshot) {
+void PublicationPins::Release(idx_t catalog, int64_t snapshot) {
 	lock_guard<mutex> guard(lock);
 	auto &reserved = catalogs[catalog].reserved;
 	auto position = std::find(reserved.begin(), reserved.end(), snapshot);
@@ -94,7 +106,7 @@ void PublicationPins::Release(const string &catalog, int64_t snapshot) {
 	}
 }
 
-vector<int64_t> PublicationPins::ReservedBeforeExpiry(const string &catalog, const vector<int64_t> &selection) {
+vector<int64_t> PublicationPins::ReservedBeforeExpiry(idx_t catalog, const vector<int64_t> &selection) {
 	lock_guard<mutex> guard(lock);
 	auto &pins = catalogs[catalog];
 	for (auto id : selection) {
@@ -113,10 +125,11 @@ bool PublicationPinReservation::TryReserve(DatabaseInstance &db, const string &c
 	if (!pins) {
 		pins = db.GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
 	}
-	if (!pins->TryReserve(catalog, snapshot)) {
+	auto attachment = AttachmentId(db, catalog);
+	if (!pins->TryReserve(attachment, snapshot)) {
 		return false;
 	}
-	reserved.emplace_back(catalog, snapshot);
+	reserved.emplace_back(attachment, snapshot);
 	return true;
 }
 
@@ -174,7 +187,7 @@ static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string 
 static unordered_set<int64_t> RetainedPublicationSnapshots(Connection &con, const string &catalog,
                                                            const vector<int64_t> &selection) {
 	auto pins = con.context->db->GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
-	auto reserved = pins->ReservedBeforeExpiry(catalog, selection);
+	auto reserved = pins->ReservedBeforeExpiry(AttachmentId(*con.context->db, catalog), selection);
 	unordered_set<int64_t> retained(reserved.begin(), reserved.end());
 	for (auto id : PinnedPublicationSnapshots(con, catalog)) {
 		retained.insert(id);
