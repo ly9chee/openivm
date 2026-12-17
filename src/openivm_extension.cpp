@@ -357,6 +357,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 		refresh_collation.supports_global = false;
 		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
 	}
+	{
+		ExtensionOption refresh_attachments("internal: a transactional refresh program starts to use the databases it "
+		                                    "was compiled against",
+		                                    LogicalType::UBIGINT, RefreshAttachmentsSetting, Value(), SetScope::SESSION,
+		                                    /*is_debug_p=*/true, /*is_deprecated_p=*/false);
+		refresh_attachments.supports_global = false;
+		db_config.AddExtensionOption(Identifier(REFRESH_ATTACHMENTS_SETTING), std::move(refresh_attachments));
+	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {

@@ -529,12 +529,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// CREATE OR REPLACE of a name that holds no materialized view creates one as CREATE does. Its DuckLake program
 		// cannot drop a table or plain view of that name and bring it back if the load then fails: refuse instead.
 		// The objects an interrupted CREATE of this view retained are replaced, as recovery with CREATE OR REPLACE
-		// does (docs/internals/metadata-placement.md); its maintenance table or publication identifies them.
+		// does (docs/internals/metadata-placement.md): a view that reads its retained maintenance table or publication.
+		// A view of the name created after the interruption, while the name was free, is the user's.
 		auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, view_target_catalog, view_target_schema,
 		                                   sql_view_name);
-		bool retained_by_create =
-		    RelationExists(context, internal_target_catalog, internal_target_schema, data_table) ||
-		    RelationExists(context, internal_target_catalog, internal_target_schema, PublishedViewName(view_name));
+		bool retained_by_create = false;
+		if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+			auto definition = entry->Cast<ViewCatalogEntry>().ToSQL();
+			for (auto &internal : {data_table, PublishedViewName(view_name)}) {
+				retained_by_create = retained_by_create || (RelationExists(context, internal_target_catalog,
+				                                                           internal_target_schema, internal) &&
+				                                            StringUtil::Contains(definition, internal));
+			}
+		}
 		if (entry && !retained_by_create) {
 			throw CatalogException(
 			    "Cannot CREATE OR REPLACE MATERIALIZED VIEW \"%s\": %s \"%s\" in \"%s\".\"%s\" is not a "

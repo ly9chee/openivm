@@ -1,4 +1,5 @@
 #include "core/refresh_locks.hpp"
+#include "core/attachment_uses.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "rules/transactional_delta_capture.hpp"
@@ -634,14 +635,31 @@ void TransactionalMVLockState::SetMutationOwner(const void *owner_token) {
 	mutation_owner = owner_token;
 }
 
-void TransactionalMVLockState::DeferDeltaCleanup(vector<string> statements) {
+void TransactionalMVLockState::RecordCleanupAttachment(const string &catalog, optional_idx attachment) {
+	auto entry = cleanup_attachments.find(catalog);
+	if (entry == cleanup_attachments.end()) {
+		cleanup_attachments.emplace(catalog, attachment);
+	} else if (entry->second.IsValid() &&
+	           (!attachment.IsValid() || attachment.GetIndex() != entry->second.GetIndex())) {
+		// Cleanup deferred for two databases of one name: the name cannot tell their tables apart.
+		entry->second = optional_idx();
+	}
+}
+
+optional_idx TransactionalMVLockState::CurrentAttachment(const string &catalog) {
+	auto database = DatabaseManager::Get(owner).GetDatabase(Identifier(catalog));
+	return database ? optional_idx(database->oid) : optional_idx();
+}
+
+void TransactionalMVLockState::DeferDeltaCleanup(vector<string> statements, const AttachmentUse &uses) {
+	if (statements.empty()) {
+		return;
+	}
 	lock_guard<mutex> guard(state_lock);
-	if (deferred_delta_cleanup.empty() && !statements.empty()) {
-		// Read while the refresh holds its attachments (see AttachmentUse): no name can change meanwhile.
-		deferred_cleanup_attachments.clear();
-		for (auto &database : DatabaseManager::Get(owner).GetDatabases()) {
-			deferred_cleanup_attachments.emplace_back(database->GetName().GetIdentifierName(), database->oid);
-		}
+	// The statements name tables of the databases the refresh holds, and read its metadata.
+	for (auto &attachment : uses.Attachments()) {
+		RecordCleanupAttachment(attachment.first, attachment.second);
+		AddUnique(deferred_cleanup_catalogs, attachment.first);
 	}
 	for (auto &statement : statements) {
 		AddUnique(deferred_delta_cleanup, std::move(statement));
@@ -650,6 +668,8 @@ void TransactionalMVLockState::DeferDeltaCleanup(vector<string> statements) {
 
 void TransactionalMVLockState::TransactionCommit(MetaTransaction &transaction, ClientContext &context) {
 	vector<string> cleanup;
+	vector<string> cleanup_catalogs;
+	CleanupAttachments attachments;
 	vector<RefreshMetadata::DeltaSource> source_cleanup;
 	{
 		lock_guard<mutex> guard(state_lock);
@@ -657,32 +677,48 @@ void TransactionalMVLockState::TransactionCommit(MetaTransaction &transaction, C
 			entry.second->RecordCommit();
 		}
 		cleanup.swap(deferred_delta_cleanup);
-		// The deferred statements name the tables they delete from. Another connection may have detached a database
-		// and attached another under its name since: skip them then. They only delete delta rows every consumer has
-		// read, which the delta tables can keep.
-		auto &manager = DatabaseManager::Get(owner);
-		for (auto &attachment : deferred_cleanup_attachments) {
-			auto current = manager.GetDatabase(Identifier(attachment.first));
-			if (!cleanup.empty() && (!current || current->oid != attachment.second)) {
-				Printer::Print("OpenIVM transaction ended; external delta cleanup skipped: catalog '" +
-				               attachment.first + "' was detached or attached again");
-				cleanup.clear();
-			}
-		}
-		deferred_cleanup_attachments.clear();
+		cleanup_catalogs.swap(deferred_cleanup_catalogs);
+		attachments = cleanup_attachments;
 		source_cleanup.swap(deferred_source_delta_cleanup);
 		source_cleanup.insert(source_cleanup.end(), allocated_source_deltas.begin(), allocated_source_deltas.end());
 		allocated_source_deltas.clear();
 	}
-	CleanupUnusedSourceDeltas(context, source_cleanup, std::move(cleanup));
+	CleanupUnusedSourceDeltas(context, source_cleanup, std::move(cleanup), cleanup_catalogs, attachments);
 	RestorePendingCollation();
 	Release();
 }
 
 void TransactionalMVLockState::CleanupUnusedSourceDeltas(ClientContext &context,
                                                          const vector<RefreshMetadata::DeltaSource> &source_cleanup,
-                                                         vector<string> cleanup) {
+                                                         vector<string> cleanup, const vector<string> &cleanup_catalogs,
+                                                         const CleanupAttachments &attachments) {
 	if (!cleanup.empty() || !source_cleanup.empty()) {
+		// The cleanup names its tables. Another connection may have detached a database and attached another under
+		// its name since it was deferred: cleanup in that name is skipped then. It only deletes change rows every
+		// consumer has read, or change tables no view reads, which can stay. The names it runs in are held until it
+		// has finished (see AttachmentUse), so DETACH of them is refused meanwhile.
+		AttachmentUse held(*context.db, "clean up change tables after a transaction");
+		auto hold = [&](const string &catalog) {
+			auto entry = attachments.find(catalog);
+			if (entry == attachments.end() || !entry->second.IsValid()) {
+				return false;
+			}
+			try {
+				return held.Add(catalog, entry->second).IsValid();
+			} catch (std::exception &) {
+				return false;
+			}
+		};
+		auto skip = [](const string &catalog) {
+			Printer::Print("OpenIVM transaction ended; external delta cleanup skipped: catalog '" + catalog +
+			               "' was detached or attached again");
+		};
+		for (auto &catalog : cleanup_catalogs) {
+			if (!cleanup.empty() && !hold(catalog)) {
+				skip(catalog);
+				cleanup.clear();
+			}
+		}
 		// The caller transaction has ended, but the mutation gate still protects
 		// the committed ownership check and physical cleanup from another CREATE.
 		try {
@@ -691,6 +727,10 @@ void TransactionalMVLockState::CleanupUnusedSourceDeltas(ClientContext &context,
 			// A later CREATE in the same transaction may have reused a delta that
 			// replacement scheduled for cleanup. Check committed ownership again.
 			for (auto &source : source_cleanup) {
+				if (!hold(source.catalog_name)) {
+					skip(source.catalog_name);
+					continue;
+				}
 				if (!RefreshMetadata(con).IsMaterializedViewDelta(source) &&
 				    !RefreshMetadata::HasSourceDeltaConsumers(con, source)) {
 					cleanup.push_back("DROP TABLE IF EXISTS " + SqlUtils::FullName(source.catalog_name,
@@ -711,12 +751,18 @@ void TransactionalMVLockState::CleanupUnusedSourceDeltas(ClientContext &context,
 }
 
 void TransactionalMVLockState::DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source) {
+	// Called while the replacement holds the source's catalog (see AttachmentUse).
+	auto attachment = CurrentAttachment(source.catalog_name);
 	lock_guard<mutex> guard(state_lock);
+	RecordCleanupAttachment(source.catalog_name, attachment);
 	deferred_source_delta_cleanup.push_back(source);
 }
 
 void TransactionalMVLockState::RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source) {
+	// Called while the CREATE holds the source's catalog, right after it created the change table there.
+	auto attachment = CurrentAttachment(source.catalog_name);
 	lock_guard<mutex> guard(state_lock);
+	RecordCleanupAttachment(source.catalog_name, attachment);
 	allocated_source_deltas.push_back(source);
 	OPENIVM_DEBUG_PRINT("[DELTA OWNERSHIP] Retained allocation %s.%s.%s until publication\n",
 	                    source.catalog_name.c_str(), source.delta_schema_name.c_str(), source.delta_table_name.c_str());
@@ -729,8 +775,14 @@ vector<RefreshMetadata::DeltaSource> TransactionalMVLockState::TakeSourceDeltaAl
 	return allocations;
 }
 
-void TransactionalMVLockState::CleanupSourceDeltaAllocations(const vector<RefreshMetadata::DeltaSource> &sources) {
-	CleanupUnusedSourceDeltas(owner, sources, {});
+TransactionalMVLockState::CleanupAttachments TransactionalMVLockState::GetCleanupAttachments() {
+	lock_guard<mutex> guard(state_lock);
+	return cleanup_attachments;
+}
+
+void TransactionalMVLockState::CleanupSourceDeltaAllocations(const vector<RefreshMetadata::DeltaSource> &sources,
+                                                             const CleanupAttachments &attachments) {
+	CleanupUnusedSourceDeltas(owner, sources, {}, {}, attachments);
 }
 
 void TransactionalMVLockState::RecordSourceDeltaDrop(const string &catalog, const string &schema, const string &table) {
@@ -760,9 +812,10 @@ TransactionalMVLockState::FindDeferredSourceDelta(const string &catalog, const s
 
 void TransactionalMVLockState::TransactionRollback(MetaTransaction &transaction, ClientContext &context) {
 	auto allocations = TakeSourceDeltaAllocations();
+	auto attachments = GetCleanupAttachments();
 	// Existing deltas scheduled for final-consumer cleanup belong to the restored
 	// owners after rollback. Only newly helper-committed allocations need checking.
-	CleanupUnusedSourceDeltas(context, allocations, {});
+	CleanupUnusedSourceDeltas(context, allocations, {}, {}, attachments);
 	RestorePendingCollation();
 	Release();
 }
@@ -849,7 +902,8 @@ void TransactionalMVLockState::Release() {
 	OPENIVM_DEBUG_PRINT("[LOCK] release database mutation lock owner=%p\n", static_cast<void *>(&owner));
 	refresh_optimizers.reset();
 	deferred_delta_cleanup.clear();
-	deferred_cleanup_attachments.clear();
+	deferred_cleanup_catalogs.clear();
+	cleanup_attachments.clear();
 	deferred_source_delta_cleanup.clear();
 	allocated_source_deltas.clear();
 	dropped_source_deltas.clear();

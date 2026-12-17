@@ -1083,7 +1083,7 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			if (cross_system) {
 				post_watermark_cleanup = std::move(deferred_cleanup);
 			} else {
-				TransactionalMVLockState::Get(*exec_con.context).DeferDeltaCleanup(std::move(deferred_cleanup));
+				TransactionalMVLockState::Get(*exec_con.context).DeferDeltaCleanup(std::move(deferred_cleanup), uses);
 			}
 		}
 		auto start = std::chrono::steady_clock::now();
@@ -1274,7 +1274,7 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				// The rollback discarded the cleanup handed to the first data transaction.
 				// post_watermark_cleanup survives it and already holds the same statements.
 				TransactionalMVLockState::Get(*exec_con.context)
-				    .DeferDeltaCleanup(std::move(fallback_deferred_cleanup));
+				    .DeferDeltaCleanup(std::move(fallback_deferred_cleanup), uses);
 			}
 			executed_program = &fallback_sql;
 			set_archived_program();
@@ -2157,6 +2157,32 @@ static string RefreshOperation(const FunctionParameters &parameters, bool pipeli
 	return "refresh materialized view '" + StringUtil::Join(names, ".") + "'";
 }
 
+// The catalogs of the views in `order` and of their sources, in one metadata read: a pipeline skips a node with no
+// pending changes without reading its metadata.
+static vector<string> RefreshOrderCatalogs(Connection &con, const MetadataLocation &location,
+                                           const vector<string> &order) {
+	vector<Value> keys;
+	for (auto &node : order) {
+		keys.emplace_back(node);
+	}
+	const string selected = " WHERE view_name COLLATE \"binary\" IN (SELECT system.main.unnest($1::VARCHAR[]))";
+	auto rows =
+	    con.Query("SELECT view_catalog FROM " + location.Table(openivm::VIEWS_TABLE) + selected +
+	                  " UNION SELECT source_catalog FROM " + location.Table(openivm::DELTA_TABLES_TABLE) + selected,
+	              Value::LIST(LogicalType::VARCHAR, std::move(keys)));
+	if (rows->HasError()) {
+		throw CatalogException("OpenIVM could not read the catalogs of the refreshed views: %s", rows->GetError());
+	}
+	vector<string> catalogs;
+	for (auto &row : rows->Collection().Rows()) {
+		auto catalog = row.GetValue(0);
+		if (!catalog.IsNull()) {
+			catalogs.push_back(StringValue::Get(catalog));
+		}
+	}
+	return catalogs;
+}
+
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
@@ -2191,6 +2217,11 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	}
 	// Check cascade mode
 	auto order = RefreshOrder(context, con, metadata, parameters, pipeline, target);
+	// Hold every node's catalogs before any node is bound or refreshed: a hook of an earlier node must not detach the
+	// lake a later node reads and attach another one under its name.
+	for (auto &catalog : RefreshOrderCatalogs(con, pipeline_metadata_location, order)) {
+		uses.Add(catalog);
+	}
 	if (pipeline) {
 		if (SqlUtils::GetBoolSetting(context, "openivm_pipeline_preflight", true)) {
 			// Rebind every selected definition before any refresh. A dropped source or an
@@ -2333,7 +2364,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
                                                const shared_ptr<const RefreshMetadata::ViewRecord> &view_record,
                                                bool shapes_are_exact, MaterializedViewNames &view_names,
                                                Value &creation_collation, Value &creation_search_path,
-                                               Value &creation_timezone) {
+                                               Value &creation_timezone, const AttachmentUse &uses) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
@@ -2439,7 +2470,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	if (disable_row_group_pruner) {
 		lock_state.DisableRefreshOptimizers(context, true);
 	}
-	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
+	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup), uses);
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
 	// can distinguish them from deltas retained for other consumers.
@@ -2511,26 +2542,6 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	                    timestamp.c_str());
 	return stamped;
 }
-
-// Drops the pending attachment uses of a refresh program unless its expansion succeeds (see RefreshQuery).
-class PendingAttachmentUses {
-public:
-	explicit PendingAttachmentUses(ClientContext &context) : context(context) {
-	}
-	~PendingAttachmentUses() {
-		auto state = QueryAttachmentUses::TryGet(context);
-		if (!keep && state) {
-			state->DropPending();
-		}
-	}
-	void Keep() {
-		keep = true;
-	}
-
-private:
-	ClientContext &context;
-	bool keep = false;
-};
 
 static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	if (pipeline) {
@@ -2607,10 +2618,10 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	}
 	RefreshMetadata metadata(metadata_con);
 	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
-	// The returned program runs in the query this pragma expands into: DETACH of the catalogs it reads is refused until
-	// that query ends. An expansion that fails drops them.
-	auto &program_uses = QueryAttachmentUses::Pending(context, RefreshOperation(parameters, pipeline));
-	PendingAttachmentUses pending_uses(context);
+	// DETACH of the catalogs the program reads is refused while it compiles, and from its first statement until the
+	// end of the query it runs in. A prepared pragma expands without running: its program then holds nothing.
+	const auto operation = RefreshOperation(parameters, pipeline);
+	AttachmentUse program_uses(*context.db, operation);
 	program_uses.Add(SqlUtils::CurrentDatabase(metadata_con));
 
 	// Switch to each view's collation and TimeZone as its statements execute: a hook or concurrent SET GLOBAL may
@@ -2661,9 +2672,9 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		}
 		if (hook_mode != "replace") {
 			Value creation_collation, creation_search_path, creation_timezone;
-			auto node_program =
-			    BuildTransactionalRefreshViewSQL(context, metadata_con, entry, view_record, !hook_before, view_names,
-			                                     creation_collation, creation_search_path, creation_timezone);
+			auto node_program = BuildTransactionalRefreshViewSQL(context, metadata_con, entry, view_record,
+			                                                     !hook_before, view_names, creation_collation,
+			                                                     creation_search_path, creation_timezone, program_uses);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
 			    !creation_search_path.IsNull() ||
@@ -2680,8 +2691,15 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		}
 	}
 	program += "SELECT true AS Success";
-	pending_uses.Keep();
-	return program;
+	return "SET SESSION " + string(REFRESH_ATTACHMENTS_SETTING) + " = " +
+	       to_string(QueryAttachmentUses::AddProgram(context, program_uses, operation)) + ";\n" + program;
+}
+
+void RefreshAttachmentsSetting(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("%s is internal to OpenIVM refresh programs", REFRESH_ATTACHMENTS_SETTING);
+	}
+	QueryAttachmentUses::StartProgram(context, parameter.GetValue<uint64_t>());
 }
 
 void RefreshCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {

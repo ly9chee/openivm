@@ -1226,6 +1226,17 @@ static void TestVacantNameInUse() {
 		if (!use.Add("used").IsValid()) {
 			throw InvalidInputException("Could not use an attached database");
 		}
+		// While the name holds a database, an ATTACH of it is refused too: that database can be an uncommitted ATTACH,
+		// which a rollback detaches before this ATTACH installs its own.
+		for (auto &sql : {"ATTACH ':memory:' AS used", "ATTACH IF NOT EXISTS ':memory:' AS used"}) {
+			auto result = con.Query(sql);
+			if (!result->HasError() ||
+			    result->GetError().find("Cannot ATTACH 'used': OpenIVM is using it to test operation") ==
+			        string::npos) {
+				throw InvalidInputException("%s of an occupied name in use was not refused: %s", sql,
+				                            result->HasError() ? result->GetError() : string("it succeeded"));
+			}
+		}
 		// As a rollback detaches it: without a statement.
 		con.context->RunFunctionInTransaction([&]() {
 			DatabaseManager::Get(instance).DetachDatabase(*con.context, Identifier("used"),
@@ -1241,6 +1252,19 @@ static void TestVacantNameInUse() {
 		}
 	}
 	Execute(con, "ATTACH ':memory:' AS used;");
+	// With a TYPE, ATTACH keeps a type prefix of the path in the name it derives: this one would replace
+	// "duckdb:swap", not swap.
+	Execute(con, "ATTACH ':memory:' AS \"duckdb:swap\";");
+	AttachmentUse use(instance, "test operation");
+	if (!use.Add("duckdb:swap").IsValid()) {
+		throw InvalidInputException("Could not use an attached database");
+	}
+	auto replace = con.Query("ATTACH OR REPLACE 'duckdb:swap.db' (TYPE duckdb)");
+	if (!replace->HasError() ||
+	    replace->GetError().find("Cannot ATTACH OR REPLACE 'duckdb:swap': OpenIVM is using it") == string::npos) {
+		throw InvalidInputException("ATTACH OR REPLACE with a TYPE replaced a database in use: %s",
+		                            replace->HasError() ? replace->GetError() : string("it succeeded"));
+	}
 }
 
 // A plan that is only extracted, of a DETACH or of an expiry, leaves no DETACH mark and no attachment use behind:
@@ -1258,6 +1282,8 @@ static void TestPlanOnlyBindsHoldNothing(const string &path, const string &repos
 	                 " AS dl (DATA_PATH " + Value(path + "_files").ToSQLString() + ");");
 	Execute(con, "CREATE TABLE dl.src(k INTEGER, v INTEGER); INSERT INTO dl.src SELECT i % 5, i FROM range(100) t(i);");
 	Execute(con, "CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
+	// A native view over the lake: in an explicit transaction its refresh is a program in the caller's transaction.
+	Execute(con, "CREATE MATERIALIZED VIEW native_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
 	for (bool explicit_transaction : {false, true}) {
 		if (explicit_transaction) {
 			Execute(con, "BEGIN;");
@@ -1266,6 +1292,14 @@ static void TestPlanOnlyBindsHoldNothing(const string &path, const string &repos
 		// A refresh on another connection is not refused as if a DETACH of `dl` were running.
 		Execute(other, "INSERT INTO dl.src VALUES (1, 1000); PRAGMA refresh('dl.totals');");
 		con.ExtractPlan("CALL ducklake_expire_snapshots('dl', older_than => now(), dry_run => true)");
+		if (explicit_transaction) {
+			// A prepared refresh pragma expands its program without running it: the program holds nothing. (Its
+			// expansion takes the mutation gate for the transaction, so the other connection writes nothing after it.)
+			auto prepared = con.Prepare("PRAGMA refresh('native_totals')");
+			if (prepared->HasError()) {
+				throw InvalidInputException("Could not prepare a refresh: %s", prepared->GetError());
+			}
+		}
 		// Nor is a rename, which is guarded as DETACH is, refused as if an expiry were using `dl`.
 		Execute(other, "ALTER DATABASE dl SET ALIAS TO dl_renamed; ALTER DATABASE dl_renamed SET ALIAS TO dl;");
 		if (explicit_transaction) {

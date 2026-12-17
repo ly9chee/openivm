@@ -36,11 +36,9 @@ public:
 	void Release(idx_t attachment, const string &catalog, const string &operation);
 	// Throws when an operation uses one of `catalogs`: the attachment the name holds, which `statement` would take
 	// away from it, or the name itself, which `statement` would give to another database. A name an operation uses can
-	// be vacant if the database was detached without a statement, as the rollback of an ATTACH does. With
-	// `vacant_only`, a statement that only attaches, the check applies to vacant names only: one that holds a database
-	// makes the statement fail or do nothing. Otherwise no operation starts to use these names until EndDetach.
-	void BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement,
-	                 bool vacant_only = false);
+	// be vacant if the database was detached without a statement, as the rollback of an ATTACH does. Otherwise no
+	// operation starts to use these names until EndDetach.
+	void BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement);
 	void EndDetach(const vector<string> &catalogs);
 
 private:
@@ -72,6 +70,10 @@ public:
 	bool Unchanged() const;
 	// The attachment this operation uses under `catalog`; invalid when it uses none.
 	optional_idx Attachment(const string &catalog) const;
+	// Each catalog this operation uses, with its attachment.
+	const vector<pair<string, idx_t>> &Attachments() const {
+		return attachments;
+	}
 
 private:
 	DatabaseInstance &db;
@@ -82,8 +84,9 @@ private:
 
 // Uses that last until the end of the current query: CREATE MATERIALIZED VIEW and snapshot expiry span the planning
 // and the execution of their statement. A plan that is only extracted or prepared gets no query end, so outside a
-// query a use is held by its caller instead. A refresh in an explicit transaction is a pragma whose expansion runs in
-// the next query; its use is pending until that query begins.
+// query a use is held by its caller instead. A refresh in an explicit transaction is a pragma that returns a program,
+// which may never run (a prepared pragma expands without executing): the program's first statement starts its use
+// (StartProgram), on the attachments its expansion compiled against.
 class QueryAttachmentUses : public ClientContextState {
 public:
 	static QueryAttachmentUses &Get(ClientContext &context);
@@ -91,15 +94,17 @@ public:
 
 	// A use by `operation` until the end of the current query; outside a query, a use `local` holds.
 	static AttachmentUse &Use(ClientContext &context, const string &operation, unique_ptr<AttachmentUse> &local);
-	// A use by `operation` for the next query of this connection. Dropped if the transaction ends first, or by
-	// DropPending.
-	static AttachmentUse &Pending(ClientContext &context, const string &operation);
-	void DropPending();
+	// Registers the attachments `compiled` holds for a program that will start using them; returns the id to pass to
+	// StartProgram. Holds nothing in the registry: a program that never runs blocks no DETACH. Forgotten when the
+	// transaction ends.
+	static idx_t AddProgram(ClientContext &context, const AttachmentUse &compiled, const string &operation);
+	// Uses, until the end of the current query, the attachments program `id` was compiled against. Throws when a name
+	// holds another attachment by now, or outside a query.
+	static void StartProgram(ClientContext &context, idx_t id);
 	// The attachment a use of this query holds under `catalog`; invalid when none does.
 	optional_idx Attachment(const string &catalog) const;
 	// Whether every use of this query still finds its attachments under their names.
 	bool Unchanged() const;
-	void QueryBegin(ClientContext &context) override;
 	void QueryEnd() override;
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override;
@@ -110,8 +115,13 @@ public:
 	static void GuardDetach(PlannerExtensionInput &input, BoundStatement &statement);
 
 private:
+	struct Program {
+		string operation;
+		vector<pair<string, idx_t>> attachments;
+	};
 	vector<unique_ptr<AttachmentUse>> uses;
-	vector<unique_ptr<AttachmentUse>> pending;
+	unordered_map<idx_t, Program> programs;
+	idx_t next_program = 0;
 };
 
 } // namespace duckdb

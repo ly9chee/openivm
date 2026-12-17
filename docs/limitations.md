@@ -86,8 +86,8 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
   first; creating the MV inside a later transaction then works.
   ([#36](https://github.com/openivm/openivm/issues/36))
 - **No DETACH of a lake a refresh is using.** While a refresh, `CREATE MATERIALIZED VIEW`
-  or an intercepted `ducklake_expire_snapshots` runs, `DETACH` (or `ATTACH OR REPLACE`, or
-  `ALTER DATABASE ... SET ALIAS`) of the view's catalog, a source's catalog or the metadata
+  or an intercepted `ducklake_expire_snapshots` runs, `DETACH` (or `ATTACH` under its name,
+  or `ALTER DATABASE ... SET ALIAS`) of the view's catalog, a source's catalog or the metadata
   catalog is refused with
   `Cannot DETACH '<name>': OpenIVM is using it to refresh materialized view '<view>'`.
   Retry it after the refresh. See [DETACH while a refresh runs](ducklake.md#detach-while-a-refresh-runs).

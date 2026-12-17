@@ -206,6 +206,22 @@ SELECT x FROM dl.plain;
 ----
 1
 
+# Also when a CREATE of that name was interrupted and retained its maintenance table: the plain view created after
+# the interruption does not read it, so it is not the CREATE's.
+statement ok
+CREATE TABLE dl.main.openivm_data___openivm_mv_646c_6d61696e_706c61696e32_(x INTEGER);
+CREATE VIEW dl.plain2 AS SELECT 42 AS x;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.plain2 AS SELECT k, CAST(v AS INTEGER) AS v FROM dl.src;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW "plain2": view "plain2" in "dl"."main" is not a materialized view. Drop it first.
+
+query I
+SELECT x FROM dl.plain2;
+----
+42
+
 # A replacement's sources, watermarks and definition commit together. One that stops before that commit leaves the
 # replaced view's metadata, which still reads dl.a, and the mark: the next refresh recomputes the view over dl.a,
 # and later inserts into dl.a are still tracked.

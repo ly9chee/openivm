@@ -381,15 +381,17 @@ class StagedSourceDeltaCleanup {
 public:
 	explicit StagedSourceDeltaCleanup(ClientContext &context)
 	    : owner(TransactionalMVLockState::Get(context)), allocations(owner.TakeSourceDeltaAllocations()),
-	      publication_locks(owner.TakeSourcePublicationLocks()) {
+	      attachments(owner.GetCleanupAttachments()), publication_locks(owner.TakeSourcePublicationLocks()) {
 	}
 	~StagedSourceDeltaCleanup() {
-		owner.CleanupSourceDeltaAllocations(allocations);
+		owner.CleanupSourceDeltaAllocations(allocations, attachments);
 	}
 
 private:
 	TransactionalMVLockState &owner;
 	vector<RefreshMetadata::DeltaSource> allocations;
+	// Taken with the allocations: suspending the caller's transaction forgets the state's copy.
+	TransactionalMVLockState::CleanupAttachments attachments;
 	// Staged execution suspends the planning transaction. Keep source exclusion
 	// until its helper publishes ownership or reclaims the unowned allocations.
 	vector<unique_ptr<SourceAdmissionGuard>> publication_locks;

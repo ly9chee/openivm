@@ -375,22 +375,24 @@ refused, from any connection:
 Catalog Error: Cannot DETACH 'dl': OpenIVM is using it to refresh materialized view 'dl.sales'. Retry after that has finished.
 ```
 
-`ATTACH OR REPLACE` under such a name and `ALTER DATABASE ... SET ALIAS` of such a
-database or to such a name are refused the same way, also under `EXPLAIN ANALYZE`.
-A plain `ATTACH` cannot take the name while the database is attached, and is refused
-if the name is vacant because another connection rolled back the `ATTACH` that put
-the database there. The check runs when the statement executes, so a prepared
-statement is checked each time it runs and a plan that is only extracted holds
-nothing.
+`ATTACH` (also `ATTACH IF NOT EXISTS` and `ATTACH OR REPLACE`) under such a name and
+`ALTER DATABASE ... SET ALIAS` of such a database or to such a name are refused the
+same way, also under `EXPLAIN ANALYZE`. `ATTACH` is refused even while the name holds
+a database: that database can be another connection's uncommitted `ATTACH`, whose
+rollback would leave the name free for this one. The check runs when the statement
+executes, so a prepared statement is checked each time it runs and a plan that is
+only extracted holds nothing.
 
-A refresh holds its attachments until it ends, cascade and hooks included, whether
-it succeeds or fails; a refresh inside `BEGIN ... COMMIT`, a CREATE and an expiry
-hold theirs until their statement ends. Neither side waits: retry the `DETACH` once
+A refresh holds its attachments until it ends, cascade, pipeline nodes and hooks
+included, whether it succeeds or fails: those of every node from its start. A refresh
+inside `BEGIN ... COMMIT`, a CREATE and an expiry hold theirs until their statement
+ends; a refresh pragma that is only prepared holds nothing. Neither side waits: retry the `DETACH` once
 the refresh has finished. A refresh or CREATE that starts while a `DETACH`,
 `ATTACH OR REPLACE` or rename of one of its catalogs runs fails with an error naming
-the catalog; retry it afterwards. The delta cleanup a refresh inside
-`BEGIN ... COMMIT` defers to `COMMIT` is skipped if a catalog it names holds another
-database by then; it only removes rows every view has already read. The refresh
+the catalog; retry it afterwards. The cleanup a refresh or `CREATE OR REPLACE`
+inside `BEGIN ... COMMIT` defers to `COMMIT` (deleting change rows every view has
+read, dropping change tables no view reads) is skipped for a catalog that holds
+another database by then, and holds the catalogs it runs in until it has finished. The refresh
 daemon's background refreshes count too, so a `DETACH` can be refused while the
 daemon refreshes a view of that lake. Only these statements are checked: an
 extension that detaches or renames a database through DuckDB's C++ API is not.

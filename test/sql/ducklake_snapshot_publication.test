@@ -668,8 +668,8 @@ query TI
 SELECT * FROM swap_mismatches() WHERE n <> 0 AND mv <> 'native_over_swap';
 ----
 
-# ATTACH OR REPLACE of the name is refused the same way. A plain ATTACH under the name fails, as the name is taken:
-# only a refused DETACH could free it.
+# ATTACH OR REPLACE of the name is refused the same way, and so is a plain ATTACH under the name although the name is
+# taken: the database there could be an uncommitted ATTACH whose rollback frees the name.
 statement ok
 SET openivm_test_concurrent_sql = 'ATTACH OR REPLACE ''ducklake:__TEST_DIR__/publication_swap_b.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
 SET openivm_test_concurrent_sql_error = 'Cannot ATTACH OR REPLACE ''swap'': OpenIVM is using it to refresh materialized view ''swap.totals''';
@@ -687,7 +687,7 @@ SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), CO
 
 statement ok
 SET openivm_test_concurrent_sql = 'ATTACH ''ducklake:__TEST_DIR__/publication_swap_b.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
-SET openivm_test_concurrent_sql_error = 'database with name "swap" already exists';
+SET openivm_test_concurrent_sql_error = 'Cannot ATTACH ''swap'': OpenIVM is using it to refresh materialized view ''swap.totals''';
 INSERT INTO swap.src VALUES (302, 4, 1000);
 
 statement ok
@@ -833,6 +833,32 @@ ROLLBACK;
 
 statement ok
 DELETE FROM openivm_refresh_hooks WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6e61746976655f6f7665725f73776170_';
+
+# A pipeline holds the lakes of all its nodes from its start: a before-hook of a local node that comes first cannot
+# detach the lake a later node reads.
+statement ok
+CREATE TABLE local_first_src(x INTEGER);
+INSERT INTO local_first_src VALUES (1);
+CREATE MATERIALIZED VIEW local_first AS SELECT count(*) AS n FROM local_first_src;
+INSERT INTO local_first_src VALUES (2);
+INSERT INTO openivm_refresh_hooks SELECT view_name, 'DETACH swap', 'before' FROM openivm_views WHERE view_sql_name = 'local_first';
+
+statement error
+PRAGMA refresh_pipeline('local_first', 'native_over_swap');
+----
+Cannot DETACH 'swap': OpenIVM is using it to run refresh_pipeline('local_first', 'native_over_swap')
+
+statement ok
+DELETE FROM openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'local_first');
+
+statement ok
+PRAGMA refresh_pipeline('local_first', 'native_over_swap');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM native_over_swap EXCEPT ALL SELECT k, SUM(v) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM native_over_swap));
+----
+0
 
 # Once the refreshes have ended, renaming and DETACH work again; DETACH also after a refresh that failed.
 statement ok

@@ -48,3 +48,43 @@ query I
 SELECT count(*) FROM ext.main.openivm_delta_src;
 ----
 1
+
+# A replacement that no longer reads a source drops the source's change table when its transaction commits. It does
+# not drop the table of that name in another database attached under the source's name meanwhile.
+statement ok
+DETACH ext;
+ATTACH '{TEST_DIR}/deferred_cleanup_ext.db' AS ext;
+CREATE TABLE local_src(k INTEGER, v INTEGER);
+INSERT INTO local_src VALUES (1, 1);
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT k, SUM(v) AS s FROM local_src GROUP BY k;
+
+statement ok con2
+DETACH ext;
+
+statement ok con2
+ATTACH '{TEST_DIR}/deferred_cleanup_other.db' AS ext;
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ext.main.openivm_delta_src;
+----
+1
+
+statement ok
+INSERT INTO local_src VALUES (2, 2);
+
+statement ok
+PRAGMA refresh('m');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM m EXCEPT ALL SELECT k, SUM(v) FROM local_src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM local_src GROUP BY k EXCEPT ALL SELECT * FROM m));
+----
+0
