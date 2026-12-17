@@ -2190,15 +2190,18 @@ struct MaterializedViewNames {
 	}
 };
 
+// `view_record` is the view's record as metadata_con read it for this program; it serves every metadata read
+// here and in GenerateRefreshSQL.
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
-                                               const RefreshTarget &target, bool shapes_are_exact,
-                                               MaterializedViewNames &view_names, Value &creation_collation,
-                                               Value &creation_search_path, Value &creation_timezone) {
+                                               const RefreshTarget &target,
+                                               shared_ptr<const RefreshMetadata::ViewRecord> view_record,
+                                               bool shapes_are_exact, MaterializedViewNames &view_names,
+                                               Value &creation_collation, Value &creation_search_path,
+                                               Value &creation_timezone) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
-	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
-	auto view_record = metadata.LoadView(view_name);
+	metadata.UseView(view_record);
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	creation_search_path = metadata.GetCreationSearchPath(view_name);
 	creation_timezone = metadata.GetCreationTimeZone(view_name);
@@ -2473,7 +2476,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	MaterializedViewNames view_names;
 	for (auto &entry : ordered_nodes) {
 		auto &node = entry.view_name;
-		// The program reads each source at the caller's snapshot, like the pin of an autocommit refresh.
+		// The program reads each source at the caller's snapshot, like the pin of an autocommit refresh. The record
+		// also serves the program's compilation: nothing writes the metadata before it.
 		auto view_record = RefreshMetadata(metadata_con).LoadView(node);
 		if (view_record && DeferToInterruptedSources(
 		                       context, metadata_con, SourceViews(*view_record, entry.view_catalog_name),
@@ -2490,7 +2494,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		if (hook_mode != "replace") {
 			Value creation_collation, creation_search_path, creation_timezone;
 			auto node_program =
-			    BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
+			    BuildTransactionalRefreshViewSQL(context, metadata_con, entry, view_record, !hook_before, view_names,
 			                                     creation_collation, creation_search_path, creation_timezone);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
