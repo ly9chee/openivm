@@ -17,8 +17,11 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
@@ -148,7 +151,7 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 		return;
 	}
 	// Evaluate the arguments in the caller's session, which their expressions may read (getvariable, the
-	// transaction's now()). A call that cannot be evaluated here keeps its form; the optimizer check refuses
+	// transaction's now()). A call that cannot be evaluated here keeps its form; the post-bind check refuses
 	// it if it would expire a pinned snapshot.
 	string catalog;
 	string named_arguments;
@@ -206,10 +209,18 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	                    pinned.size());
 }
 
-void VerifyExpiryRetainsPublications(ClientContext &context, LogicalOperator &plan) {
+static void VerifyPlanRetainsPublications(ClientContext &context, LogicalOperator &plan) {
 	for (auto &child : plan.children) {
-		VerifyExpiryRetainsPublications(context, *child);
+		VerifyPlanRetainsPublications(context, *child);
 	}
+	// Subqueries not yet planned into joins keep their plans inside expressions.
+	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](unique_ptr<Expression> *root) {
+		ExpressionIterator::VisitExpression<BoundSubqueryExpression>(**root, [&](const BoundSubqueryExpression &sub) {
+			if (sub.Subquery().plan) {
+				VerifyPlanRetainsPublications(context, *sub.Subquery().plan);
+			}
+		});
+	});
 	if (plan.type != LogicalOperatorType::LOGICAL_GET) {
 		return;
 	}
@@ -249,6 +260,12 @@ void VerifyExpiryRetainsPublications(ClientContext &context, LogicalOperator &pl
 			                       "arguments, which retains the snapshots materialized views read.",
 			                       EXPIRE_SNAPSHOTS_FUNCTION, id, catalog, EXPIRE_SNAPSHOTS_FUNCTION, catalog);
 		}
+	}
+}
+
+void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (statement.plan) {
+		VerifyPlanRetainsPublications(input.context, *statement.plan);
 	}
 }
 

@@ -75,3 +75,33 @@ query II
 SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
 ----
 4950	4950
+
+# An expiry OpenIVM does not rewrite is refused when it is bound, whether or not the optimizer runs.
+statement ok
+INSERT INTO dl.other VALUES (4);
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT * FROM ducklake_expire_snapshots('dl', older_than => now());
+----
+which an OpenIVM materialized view publishes
+
+statement error
+SELECT (SELECT count(*) FROM ducklake_expire_snapshots('dl', older_than => now())) + x FROM dl.other;
+----
+which an OpenIVM materialized view publishes
+
+statement ok
+PRAGMA enable_optimizer;
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query II
+SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
+----
+4950	4950

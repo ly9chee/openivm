@@ -381,9 +381,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          MaterializedViewParserExtension(MaterializedViewParserExtension::ParseAlterFunction,
 	                                                          MaterializedViewParserExtension::PlanAlterFunction));
 	PlannerExtension mv_lifecycle;
-	mv_lifecycle.pre_bind_function = RetainPublicationSnapshotsBeforeExpiry;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
+	PlannerExtension snapshot_retention;
+	snapshot_retention.pre_bind_function = RetainPublicationSnapshotsBeforeExpiry;
+	snapshot_retention.post_bind_function = VerifyExpiryRetainsPublications;
+	PlannerExtension::Register(db_config, std::move(snapshot_retention));
 	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 
