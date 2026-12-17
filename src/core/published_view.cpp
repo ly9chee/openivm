@@ -68,6 +68,13 @@ static int64_t SingleSnapshotId(Connection &con, const string &sql, const string
 
 static constexpr const char *EXPIRE_SNAPSHOTS_FUNCTION = "ducklake_expire_snapshots";
 
+// DuckLake resolves its catalog argument as an identifier, so every spelling of it names the attached catalog
+// whose publications the expiry must keep.
+static string AttachedCatalogName(ClientContext &context, const string &name) {
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(name));
+	return catalog ? catalog->GetName().GetIdentifierName() : name;
+}
+
 // The snapshots that OpenIVM publication views in `catalog` read, as committed now.
 static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string &catalog) {
 	auto views = SqlUtils::QueryOrThrow(
@@ -132,7 +139,7 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 			ConstantBinder constant_binder(*binder, input.context, "ducklake_expire_snapshots argument");
 			auto value = ExpressionExecutor::EvaluateScalar(input.context, *constant_binder.Bind(expression));
 			if (i == 0) {
-				catalog = value.ToString();
+				catalog = AttachedCatalogName(input.context, value.ToString());
 				continue;
 			}
 			auto name = arguments[i].GetName().GetIdentifierName();
@@ -190,7 +197,7 @@ void VerifyExpiryRetainsPublications(ClientContext &context, LogicalOperator &pl
 		return;
 	}
 	D_ASSERT(!get.parameters.empty());
-	auto catalog = get.parameters[0].ToString();
+	auto catalog = AttachedCatalogName(context, get.parameters[0].ToString());
 	Connection con(*context.db);
 	// The call as bound, as a dry run: a form the planner hook did not rewrite (a prepared or nested call)
 	// must not expire a pinned snapshot either.

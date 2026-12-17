@@ -1,0 +1,56 @@
+# name: test/sql/ducklake_snapshot_expiry.test
+# description: Snapshot expiry keeps the snapshot every DuckLake publication reads, however the expiry is spelled, planned or timed
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository'; LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:__TEST_DIR__/snapshot_expiry.ducklake' AS dl (DATA_PATH '__TEST_DIR__/snapshot_expiry_files');
+CREATE TABLE dl.src(id INTEGER, k INTEGER, v INTEGER);
+INSERT INTO dl.src SELECT i, i % 5, i FROM range(100) t(i);
+CREATE TABLE dl.other(x INTEGER);
+CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k;
+
+# Every pinned snapshot still exists.
+statement ok
+CREATE VIEW dangling_pins AS
+SELECT count(*) AS n FROM duckdb_views() p
+WHERE p.database_name='dl' AND starts_with(p.view_name, 'openivm_visible_')
+AND NOT EXISTS (SELECT 1 FROM dl.snapshots() s WHERE contains(p.sql, 'AT (VERSION => ' || s.snapshot_id || ')'));
+
+# The catalog argument is an identifier: another spelling of it names the same catalog and keeps its pins.
+statement ok
+INSERT INTO dl.other VALUES (1);
+INSERT INTO dl.other VALUES (2);
+
+statement ok
+CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+statement error
+SELECT * FROM ducklake_expire_snapshots('DL', older_than => now());
+----
+which an OpenIVM materialized view publishes
+
+statement ok
+CALL ducklake_expire_snapshots('DL', older_than => now());
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) < n FROM snapshots_before;
+----
+true
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query I
+SELECT SUM(s) FROM dl.totals;
+----
+4950
