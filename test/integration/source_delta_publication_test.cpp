@@ -1169,7 +1169,10 @@ static idx_t SnapshotCount(Connection &con) {
 // the same name, and is refused when those values would expire a pinned snapshot.
 static void TestPreparedExpiryParameters(const string &path, const string &repository) {
 	std::cerr << "CASE prepared snapshot expiry uses the caller's parameter values" << std::endl;
-	DuckDB db(nullptr);
+	// The build's DuckLake is unsigned, as the SQL tests' runner accepts it.
+	DBConfig config;
+	config.SetOptionByName(Identifier("allow_unsigned_extensions"), Value::BOOLEAN(true));
+	DuckDB db(nullptr, &config);
 	Connection con(db);
 	// An extension directory of its own, as the SQL tests use: the user's may hold DuckLake from another origin.
 	Execute(con, "SET extension_directory = " + Value(path + "_extensions").ToSQLString() + "; INSTALL ducklake FROM " +
