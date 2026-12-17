@@ -11,6 +11,8 @@
 #include "core/sql_utils.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "rules/column_hider.hpp"
 
@@ -1123,12 +1125,48 @@ static void TestForcedFullRefresh(const string &path) {
 	             "THEN true ELSE error('Forced refresh skipped the after-hook') END;");
 }
 
+// Snapshot ids restart in a lake attached again, so publication pins are kept per attachment. The pins of a
+// detached attachment are dropped once its reservations are released.
+static void TestPublicationPinsOfDetachedCatalogs() {
+	std::cerr << "CASE publication pins of detached attachments are dropped" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &instance = *db.instance;
+	auto pins = instance.GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
+	auto attach = [&](const string &name) {
+		Execute(con, "ATTACH ':memory:' AS " + name + ";");
+		return DatabaseManager::Get(instance).GetDatabase(Identifier(name))->oid;
+	};
+	auto require_count = [&](idx_t expected, const string &message) {
+		if (pins->CatalogCount() != expected) {
+			throw InvalidInputException("%s: %llu attachments have publication pins, expected %llu", message,
+			                            pins->CatalogCount(), expected);
+		}
+	};
+	attach("held");
+	{
+		PublicationPinReservation reservation;
+		if (!reservation.TryReserve(instance, "held", 5)) {
+			throw InvalidInputException("Could not reserve a snapshot of a fresh attachment");
+		}
+		Execute(con, "DETACH held;");
+		for (idx_t i = 0; i < 3; i++) {
+			pins->ReservedBeforeExpiry(instance, attach("lake"), {1});
+			Execute(con, "DETACH lake;");
+		}
+		require_count(2, "A detached attachment kept its pins after a later expiry");
+	}
+	pins->ReservedBeforeExpiry(instance, attach("lake"), {1});
+	require_count(1, "A detached attachment kept its pins after its reservation was released");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		std::cerr << "Usage: source_delta_publication_test <fresh-database-path>" << std::endl;
 		return 2;
 	}
 	try {
+		TestPublicationPinsOfDetachedCatalogs();
 		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);
 		TestSharedMetadataUpgrade(false, true);

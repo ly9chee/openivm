@@ -5,6 +5,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "sql_dialect.hpp"
@@ -31,7 +32,8 @@ bool SharesNativePublicationStorage(ClientContext &context, const string &catalo
 // Coordinates snapshot publication with snapshot expiry in one database. A publication chooses its snapshot
 // before the view pinned to it commits, and an expiry selects snapshots before it removes them, so neither
 // can read the other's choice from the catalog. A catalog is the attachment's id, not its name: a name
-// attached again can be another lake.
+// attached again can be another lake. The state of a detached attachment is dropped once its reservations are
+// released: its id is never used again.
 class PublicationPins : public ObjectCacheEntry {
 public:
 	static string ObjectType() {
@@ -46,11 +48,13 @@ public:
 
 	// Reserves `snapshot` of `catalog` for a publication. Fails when an expiry has selected that snapshot or
 	// a later one: it may remove the snapshot after this call.
-	bool TryReserve(idx_t catalog, int64_t snapshot);
+	bool TryReserve(DatabaseInstance &db, idx_t catalog, int64_t snapshot);
 	void Release(idx_t catalog, int64_t snapshot);
 	// The reserved snapshots of `catalog`, for an expiry that selected `selection`. A snapshot reserved after
 	// this call is not in `selection`.
-	vector<int64_t> ReservedBeforeExpiry(idx_t catalog, const vector<int64_t> &selection);
+	vector<int64_t> ReservedBeforeExpiry(DatabaseInstance &db, idx_t catalog, const vector<int64_t> &selection);
+	// The number of attachments with state, for tests.
+	idx_t CatalogCount();
 
 private:
 	struct CatalogPins {
@@ -58,6 +62,9 @@ private:
 		// The newest snapshot an expiry has selected.
 		int64_t expiring_through = -1;
 	};
+	// The state of `catalog`, after dropping that of detached attachments without reservations. `attached` are
+	// the ids attached when the caller started; `catalog` was one of them.
+	CatalogPins &Pins(const unordered_set<idx_t> &attached, idx_t catalog);
 	mutex lock;
 	unordered_map<idx_t, CatalogPins> catalogs;
 };
