@@ -316,6 +316,13 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 // after `after_snapshot_id` up to `through_snapshot_id`. `ok` is false when unverifiable.
 DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
                                                 int64_t after_snapshot_id, int64_t through_snapshot_id);
+// A statement that runs in the transaction of `context` reads a snapshot-published view and its maintenance
+// table (`maintenance`) at that transaction's snapshot of the lake, while the registry says whether the
+// view's refresh is interrupted now. `published` is PublishedSnapshot() of that transaction, read before the
+// registry. Returns whether the transaction started before the view's current publication and reads
+// maintenance changes later than the publication it reads, or cannot be shown not to.
+bool PublicationPredatesMaintenance(ClientContext &context, Connection &con, const DuckLakeSourceLocation &maintenance,
+                                    int64_t published);
 
 string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const RefreshTarget &target,
                                    const string &view_query_sql, const vector<string> &delta_table_names,

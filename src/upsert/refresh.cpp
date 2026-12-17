@@ -63,30 +63,59 @@ static string DisplayViewName(RefreshMetadata &metadata, const string &view_sche
 	return (view_schema_name.empty() ? string("main") : view_schema_name) + "." + metadata.GetViewSQLName(view_key);
 }
 
-// A child of a snapshot-published view reads its parent's maintenance table history. A parent refresh
-// interrupted after its maintenance commit has not moved its pin yet; consuming that history would advance
-// the child past changes its parent does not publish, and the parent's recovery would not repeat them.
-// Returns whether a source materialized view of the recorded view is in that state, after saying so.
-// `views_table` is the registry holding the view itself. A source view registers with its own catalog,
-// which can be another registry: a DuckLake view in the frontend, a native child in its attached database.
-static bool DeferToInterruptedSources(ClientContext &context, Connection &con,
-                                      const RefreshMetadata::ViewRecord &view_record, const string &view_catalog_name,
-                                      const string &views_table, const string &display_name) {
-	string interrupted_parents;
+// The source materialized views of a recorded view. A source view registers with its own catalog, which can
+// be another registry than the view's: a DuckLake view in the frontend, a native child in its attached
+// database.
+struct SourceView {
+	string key;
+	string maintenance_table;
+	// The catalog whose registry holds the source view; empty for the registry of the view itself.
+	string registry_catalog;
+};
+
+static vector<SourceView> SourceViews(const RefreshMetadata::ViewRecord &view_record, const string &view_catalog_name) {
+	vector<SourceView> views;
 	for (auto &source : view_record.deltas) {
 		auto table = source.find("table_name");
 		if (table == source.end() || table->second.IsNull() ||
 		    !StringUtil::StartsWith(table->second.ToString(), openivm::DATA_TABLE_PREFIX)) {
 			continue;
 		}
-		auto parent = table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX));
 		auto catalog = source.find("source_catalog");
 		const bool same_registry = catalog == source.end() || catalog->second.IsNull() ||
 		                           StringUtil::CIEquals(catalog->second.ToString(), view_catalog_name);
+		views.push_back({table->second.ToString().substr(strlen(openivm::DATA_TABLE_PREFIX)), table->second.ToString(),
+		                 same_registry ? string() : catalog->second.ToString()});
+	}
+	return views;
+}
+
+// A child of a snapshot-published view reads its parent's maintenance table history. A parent refresh
+// interrupted after its maintenance commit has not moved its pin yet; consuming that history would advance
+// the child past changes its parent does not publish, and the parent's recovery would not repeat them.
+// Returns whether a source materialized view of the recorded view is in that state, after saying so.
+// `views_table` is the registry holding the view itself.
+// `caller_transaction` is the view when its refresh runs in the transaction of `context`. That transaction
+// reads the lake at its own snapshot, which can be one an interrupted source refresh left and has since
+// recovered from; such a refresh is deferred too.
+static bool DeferToInterruptedSources(ClientContext &context, Connection &con, const vector<SourceView> &sources,
+                                      const string &views_table, const string &display_name,
+                                      optional_ptr<const RefreshTarget> caller_transaction = nullptr) {
+	string interrupted_parents;
+	string republished_parents;
+	for (auto &source : sources) {
+		auto &parent = source.key;
+		DuckLakeSourceLocation maintenance;
+		int64_t published = -1;
+		if (caller_transaction) {
+			// Before the registry read, so that read is of a state no older than the transaction's snapshot.
+			maintenance = ResolveDuckLakeSourceLocation(con, *caller_transaction, source.maintenance_table);
+			published = PublishedSnapshot(context, maintenance.catalog_name, maintenance.schema_name, parent);
+		}
 		auto parent_views_table =
-		    same_registry
+		    source.registry_catalog.empty()
 		        ? views_table
-		        : MetadataLocator::Resolve(context, con, catalog->second.ToString()).Table(openivm::VIEWS_TABLE);
+		        : MetadataLocator::Resolve(context, con, source.registry_catalog).Table(openivm::VIEWS_TABLE);
 		auto state = SqlUtils::QueryOrThrow(con,
 		                                    "SELECT 1 FROM " + parent_views_table + " WHERE " +
 		                                        RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
@@ -94,10 +123,19 @@ static bool DeferToInterruptedSources(ClientContext &context, Connection &con,
 		if (state->RowCount() != 0) {
 			interrupted_parents +=
 			    (interrupted_parents.empty() ? "'" : ", '") + RefreshMetadata::KeyDisplayName(parent) + "'";
+		} else if (PublicationPredatesMaintenance(context, con, maintenance, published)) {
+			republished_parents +=
+			    (republished_parents.empty() ? "'" : ", '") + RefreshMetadata::KeyDisplayName(parent) + "'";
 		}
 	}
-	if (interrupted_parents.empty()) {
+	if (interrupted_parents.empty() && republished_parents.empty()) {
 		return false;
+	}
+	if (interrupted_parents.empty()) {
+		Printer::Print("Warning: skipping refresh of '" + display_name +
+		               "': this transaction started before its source materialized view " + republished_parents +
+		               " published its last refresh. Refresh '" + display_name + "' in a new transaction.");
+		return true;
 	}
 	Printer::Print("Warning: skipping refresh of '" + display_name + "' until its source materialized view " +
 	               interrupted_parents + " completes its interrupted refresh.");
@@ -641,7 +679,7 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such
 	// commit the pin includes is visible here, whichever client made it. One made after the pin fails the
 	// source check of this attempt, and the retry reads the marker.
-	if (view_record && DeferToInterruptedSources(context, probe_con, *view_record, view_catalog_name,
+	if (view_record && DeferToInterruptedSources(context, probe_con, SourceViews(*view_record, view_catalog_name),
 	                                             metadata_location.Table(openivm::VIEWS_TABLE), display_name)) {
 		profiler.AddTotal();
 		profiler.Flush();
@@ -1674,8 +1712,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	if (has_refresh_hook) {
 		// A deferred refresh runs none of its hooks. RefreshViewAttempt repeats the check for the refresh itself.
 		auto view_record = RefreshMetadata(con).LoadView(view_name);
-		if (view_record && DeferToInterruptedSources(context, con, *view_record, target.view_catalog_name,
-		                                             openivm::VIEWS_TABLE, display_name())) {
+		if (view_record &&
+		    DeferToInterruptedSources(context, con, SourceViews(*view_record, target.view_catalog_name),
+		                              openivm::VIEWS_TABLE, display_name())) {
 			return;
 		}
 	}
@@ -2370,9 +2409,9 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		auto &node = entry.view_name;
 		// The program reads each source at the caller's snapshot, like the pin of an autocommit refresh.
 		auto view_record = RefreshMetadata(metadata_con).LoadView(node);
-		if (view_record &&
-		    DeferToInterruptedSources(context, metadata_con, *view_record, entry.view_catalog_name,
-		                              openivm::VIEWS_TABLE, DisplayViewName(metadata, entry.view_schema_name, node))) {
+		if (view_record && DeferToInterruptedSources(
+		                       context, metadata_con, SourceViews(*view_record, entry.view_catalog_name),
+		                       openivm::VIEWS_TABLE, DisplayViewName(metadata, entry.view_schema_name, node), &entry)) {
 			continue;
 		}
 		string hook_sql;

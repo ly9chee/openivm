@@ -169,6 +169,24 @@ static void AppendPinnedVersions(ClientContext &context, const string &view_sql,
 	});
 }
 
+int64_t PublishedSnapshot(ClientContext &context, const string &catalog, const string &schema,
+                          const string &view_name) {
+	vector<int64_t> pins;
+	auto lookup = [&]() {
+		auto entry =
+		    SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, catalog, schema, PublishedViewName(view_name));
+		if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+			AppendPinnedVersions(context, entry->ToSQL(), pins);
+		}
+	};
+	if (context.transaction.HasActiveTransaction()) {
+		lookup();
+	} else {
+		context.RunFunctionInTransaction(lookup);
+	}
+	return pins.empty() ? -1 : pins.front();
+}
+
 // The snapshots that OpenIVM publication views in `catalog` read, as committed now.
 static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string &catalog) {
 	auto views = SqlUtils::QueryOrThrow(

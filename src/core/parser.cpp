@@ -33,6 +33,7 @@
 #include "core/time_travel_pins.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_compiler.hpp"
+#include "upsert/refresh_internal.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -879,6 +880,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
 			// parent has not published, and its recovery would not repeat them for this view.
 			auto parent = PublishedSourceViewName(source.table_name);
+			// Before the registry read, so that read is of a state no older than this transaction's snapshot.
+			auto published = PublishedSnapshot(context, source.catalog_name, source.schema_name, parent);
 			Connection parent_con(*context.db);
 			// A source view registers with its own catalog, which can be another registry than this view's.
 			auto parent_location = StringUtil::CIEquals(source.catalog_name, internal_target_catalog)
@@ -894,6 +897,15 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				                       "interrupted refresh. Refresh '%s' first",
 				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent),
 				                       RefreshMetadata::KeyDisplayName(parent));
+			}
+			// The registry describes the lake now. An older transaction can still read the snapshot an
+			// interrupted refresh left, after that refresh has recovered.
+			if (PublicationPredatesMaintenance(
+			        context, parent_con, {source.catalog_name, source.schema_name, source.table_name}, published)) {
+				throw CatalogException("Cannot create materialized view '%s': this transaction started before its "
+				                       "source materialized view '%s' published its last refresh. Create it in a "
+				                       "new transaction",
+				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent));
 			}
 			view_query = SqlUtils::ReplaceTableReferences(
 			    view_query, entry.first,

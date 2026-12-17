@@ -22,6 +22,9 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatement &statement);
 bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
                            const string &view_name);
+// The DuckLake snapshot the publication of `view_name` pins as the transaction of `context` reads it; -1 when
+// the view has no snapshot publication.
+int64_t PublishedSnapshot(ClientContext &context, const string &catalog, const string &schema, const string &view_name);
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name);
 
