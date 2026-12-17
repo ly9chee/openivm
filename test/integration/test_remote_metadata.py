@@ -680,6 +680,45 @@ def ducklake_lease_scenario(binary: Path, dsn: str, root: Path):
             racing.value(bag_difference(downstream, downstream_base)) == "0"
         ), "the downstream view missed the rows its upstream view published on recovery"
         assert racing.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
+        # A before-hook commits ahead of its refresh, so that refresh must not be deferred after the hook ran.
+        # A view with one holds the leases of its source views from before the hook until the refresh ends:
+        # no other client can start, or be interrupted in, a source refresh in between.
+        source_leases = (
+            f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases l JOIN control.{schema}.openivm_views v "
+            "USING (view_name) WHERE v.view_sql_name = 'event_totals'"
+        )
+        hooked = client()
+        cascade_off = "SET openivm_cascade_refresh = 'off';\n"
+        hooked.run(
+            "CREATE TABLE lake.main.hook_log (source_leases BIGINT);\n"
+            f"INSERT INTO control.{schema}.openivm_refresh_hooks SELECT view_name, "
+            f"{sql_literal('INSERT INTO lake.main.hook_log ' + source_leases)}, 'before' "
+            f"FROM control.{schema}.openivm_views WHERE view_sql_name = 'event_big';\n"
+            "INSERT INTO lake.main.events VALUES (9100, 1, 7);\n" + cascade_off + f"PRAGMA refresh('{view}');\n"
+        )
+        hooked.run(cascade_off + f"PRAGMA refresh('{downstream}');\n")
+        assert hooked.value("SELECT source_leases FROM lake.main.hook_log;") == "1", "the hook ran without the lease"
+        assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
+        # Another client holds the source view: the refresh waits, and its hook has not run.
+        hooked.run(
+            "INSERT INTO lake.main.events VALUES (9101, 1, 7);\n" + cascade_off + f"PRAGMA refresh('{view}');\n"
+            f"INSERT INTO control.{schema}.openivm_refresh_leases "
+            "SELECT view_name, 'test-source-owner', TIMESTAMP '2099-01-01' "
+            f"FROM control.{schema}.openivm_views WHERE view_sql_name = 'event_totals';\n"
+        )
+        skipped = hooked.run(cascade_off + f"PRAGMA refresh('{downstream}');\n")
+        assert (
+            "skipping refresh of 'main.event_big' while another OpenIVM client holds" in skipped.stderr
+        ), skipped.stderr
+        assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "1", "a skipped refresh ran its before-hook"
+        hooked.run(
+            f"DELETE FROM control.{schema}.openivm_refresh_leases;\n"
+            + cascade_off
+            + f"PRAGMA refresh('{downstream}');\n"
+        )
+        assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "2"
+        assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
+        assert hooked.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
     finally:
         drop_schema(binary, dsn, schema)
 

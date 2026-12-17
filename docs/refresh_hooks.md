@@ -46,6 +46,10 @@ The examples below register hooks by selecting the key this way. A hook row whos
   `PRAGMA refresh_pipeline`, and for cascaded views. A failing `before` or `replace` hook leaves
   that view unchanged. Views of the same autocommit cascade that refreshed earlier stay
   committed, and views after the failing one are not refreshed.
+- **Source views:** a refresh that is skipped because a source materialized view has an
+  interrupted refresh runs none of its hooks. With remote metadata, a view with a `before` hook
+  holds the refresh leases of its source views while it refreshes; when another client holds
+  one, the refresh is skipped with a warning before the hook runs.
 - **After-hooks:** when every write of the hook binds to the MV's own catalog, the hook runs in
   the refresh transaction; if it fails, the refresh rolls back. DuckLake MVs, hooks that write
   to another database, and scripts whose write targets cannot be resolved before execution run

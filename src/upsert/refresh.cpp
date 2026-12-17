@@ -90,6 +90,31 @@ static vector<SourceView> SourceViews(const RefreshMetadata::ViewRecord &view_re
 	return views;
 }
 
+// A before-hook commits ahead of the refresh it belongs to, so that refresh must not be deferred once the
+// hook has run. Within this database the mutation gate keeps every source view from starting a refresh in
+// between. Across clients sharing remote metadata the refresh leases of the source views do: taken before
+// the hook and its check of those views, and held until the refresh ends.
+// `location` is the registry of the view itself. Returns false, after saying so, when another client holds one.
+static bool LeaseSourceViews(ClientContext &context, Connection &con, const vector<SourceView> &sources,
+                             const MetadataLocation &location, const string &display_name,
+                             vector<unique_ptr<RefreshLease>> &leases) {
+	for (auto &source : sources) {
+		try {
+			leases.push_back(make_uniq<RefreshLease>(
+			    context,
+			    source.registry_catalog.empty() ? location
+			                                    : MetadataLocator::Resolve(context, con, source.registry_catalog),
+			    source.key));
+		} catch (const TransactionException &) {
+			Printer::Print("Warning: skipping refresh of '" + display_name +
+			               "' while another OpenIVM client holds its source materialized view '" +
+			               RefreshMetadata::KeyDisplayName(source.key) + "'.");
+			return false;
+		}
+	}
+	return true;
+}
+
 // A child of a snapshot-published view reads its parent's maintenance table history. A parent refresh
 // interrupted after its maintenance commit has not moved its pin yet; consuming that history would advance
 // the child past changes its parent does not publish, and the parent's recovery would not repeat them.
@@ -1688,7 +1713,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	};
 	// Hooks and the refresh they wrap share one lease on remote metadata.
 	Connection lease_con(*context.db);
-	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, target.view_catalog_name), view_name);
+	auto location = MetadataLocator::Resolve(context, lease_con, target.view_catalog_name);
+	RefreshLease lease(context, location, view_name);
+	vector<unique_ptr<RefreshLease>> source_leases;
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
 	string hook_mode;
@@ -1712,10 +1739,13 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	if (has_refresh_hook) {
 		// A deferred refresh runs none of its hooks. RefreshViewAttempt repeats the check for the refresh itself.
 		auto view_record = RefreshMetadata(con).LoadView(view_name);
-		if (view_record &&
-		    DeferToInterruptedSources(context, con, SourceViews(*view_record, target.view_catalog_name),
-		                              openivm::VIEWS_TABLE, display_name())) {
-			return;
+		if (view_record) {
+			auto sources = SourceViews(*view_record, target.view_catalog_name);
+			if ((hook_mode == "before" &&
+			     !LeaseSourceViews(context, con, sources, location, display_name(), source_leases)) ||
+			    DeferToInterruptedSources(context, con, sources, openivm::VIEWS_TABLE, display_name())) {
+				return;
+			}
 		}
 	}
 
