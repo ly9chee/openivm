@@ -282,6 +282,9 @@ SELECT (SELECT count(*) FROM (FROM star_nterm EXCEPT ALL FROM star_expected)),
 0	0
 
 statement ok
+SET openivm_regular_nterm=false;
+
+statement ok
 PRAGMA refresh('star_incex');
 
 query II
@@ -289,6 +292,9 @@ SELECT (SELECT count(*) FROM (FROM star_incex EXCEPT ALL FROM star_expected)),
        (SELECT count(*) FROM (FROM star_expected EXCEPT ALL FROM star_incex));
 ----
 0	0
+
+statement ok
+SET openivm_regular_nterm=true;
 
 statement ok
 PRAGMA refresh('star_totals');
@@ -318,6 +324,17 @@ SELECT (SELECT count(*) FROM ((SELECT v1, count(*), sum(amount) FROM star_expect
                               (SELECT v1, count(*), sum(amount) FROM star_expected GROUP BY v1)));
 ----
 0
+
+# Two changed inputs: the view with the telescoping rule enabled builds the same inclusion-exclusion terms
+# (three, against two telescoping terms) as the view refreshed with the rule disabled. Only star_nterm has a
+# consumer, whose publication delta adds a CROSS JOIN.
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) - len(regexp_extract_all(content, ' CROSS JOIN '))
+        FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f6e7465726d_.sql')) =
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) - len(regexp_extract_all(content, ' CROSS JOIN '))
+        FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_737461725f696e636578_.sql'));
+----
+true
 
 # ==========================================
 # Inner join chain with a filter and an expression: all four inputs change.
