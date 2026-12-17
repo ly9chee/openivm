@@ -1469,6 +1469,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	} else {
 		// Global column enumeration binds every snapshot publication view. Read only
 		// this delta table and copy its schema while the catalog transaction is live.
+		// Metadata is read first: a read the view's record cannot serve queries `con`, whose context the
+		// transaction function holds locked.
+		const auto sql_name = metadata.GetViewSQLName(view_name);
 		con.context->RunFunctionInTransaction([&]() {
 			auto &entry = SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name,
 			                                 SqlUtils::DeltaName(view_name));
@@ -1479,7 +1482,6 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			      std::any_of(column_types.begin(), column_types.end(),
 			                  [](const LogicalType &type) { return type.id() == LogicalTypeId::VARCHAR; })))) {
 				// DuckLake strips collations from storage. The public view preserves the bound output types.
-				auto sql_name = metadata.GetViewSQLName(view_name);
 				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
 				    *con.context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
 				                                Identifier(sql_name.empty() ? view_name : sql_name)));

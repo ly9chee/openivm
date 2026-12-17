@@ -377,11 +377,13 @@ static string ReadFullRefreshPlanSignature(Connection &con, RefreshMetadata &met
 		    RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name));
 		tracked_sources.insert(SqlUtils::FullName(source.catalog_name, source.schema_name, name));
 	}
+	// Read before the transaction function: a value the view's record does not hold (a column an older
+	// registry lacks) is read with a query on `con`, whose context the function holds locked.
+	const auto query = metadata.GetViewQuery(view_name);
+	const bool pinned_timezone = !metadata.GetCreationTimeZone(view_name).IsNull();
 	string signature;
-	con.context->RunFunctionInTransaction([&]() {
-		signature = FullRefreshPlanSignature(*con.context, metadata.GetViewQuery(view_name), tracked_sources,
-		                                     !metadata.GetCreationTimeZone(view_name).IsNull());
-	});
+	con.context->RunFunctionInTransaction(
+	    [&]() { signature = FullRefreshPlanSignature(*con.context, query, tracked_sources, pinned_timezone); });
 	return signature;
 }
 
