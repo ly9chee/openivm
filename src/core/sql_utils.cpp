@@ -536,8 +536,13 @@ ScopedTimeZone::ScopedTimeZone(ClientContext &context, const Value &time_zone_p)
 		return;
 	}
 	previous = SessionTimeZone::Capture(context);
-	if (!previous.setting_index.IsValid() ||
-	    (!previous.value.IsNull() && previous.value.ToString() == time_zone_p.ToString())) {
+	if (!previous.setting_index.IsValid()) {
+		// Without the setting, casts would use UTC and mix with rows computed under the recorded TimeZone.
+		throw InvalidInputException("Cannot maintain a materialized view created under TimeZone '%s': the TimeZone "
+		                            "setting is not available. Load the icu extension (LOAD icu) and retry",
+		                            time_zone_p.ToString());
+	}
+	if (!previous.value.IsNull() && previous.value.ToString() == time_zone_p.ToString()) {
 		return;
 	}
 	time_zone = time_zone_p;

@@ -345,7 +345,8 @@ struct SessionTimeZone {
 };
 
 // Pins a view's creation `time_zone` at session scope, like ScopedDefaultCollation. NULL (a view created before
-// its TimeZone was recorded) pins nothing, so the context keeps its own TimeZone.
+// its TimeZone was recorded) pins nothing, so the context keeps its own TimeZone. Throws when a recorded TimeZone
+// cannot be applied because ICU, which owns the setting, is not loaded.
 class ScopedTimeZone {
 public:
 	ScopedTimeZone(ClientContext &context, const Value &time_zone);
