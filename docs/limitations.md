@@ -38,7 +38,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 
 | Construct | Why |
 |---|---|
-| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. Casts between `TIMESTAMP`/`DATE` and `TIMESTAMPTZ` (including a timestamp literal without an offset) read only the `TimeZone`, which the view pins at creation (see **TimeZone** below), so they stay incremental; other ICU functions that read the `TimeZone` still use full refresh. |
+| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. Casts between `TIMESTAMP`/`DATE` and `TIMESTAMPTZ` (including a timestamp literal without an offset) read the `TimeZone` and the `Calendar`, which a view created under the Gregorian calendar pins (see **TimeZone** below), so they stay incremental there; under another `Calendar` they use full refresh; other ICU functions that read the `TimeZone` still use full refresh. |
 | Non-additive scalar expression above an aggregate that references aggregate output (e.g. `CASE WHEN SUM(x) > 1000 THEN 'big' ELSE 'small' END`, string concat of aggregate results) | Can't sum deltas of the scalar, can't pass through either (value depends on merged aggregate state). The compiler triggers group-recompute for any non-summable non-key column — see below. |
 
 ## Constructs that trigger partial recompute (not full refresh, but not full incremental either)
@@ -293,7 +293,11 @@ other dialects.
   casts that read it remain non-deterministic for them. A full-refresh view of an older OpenIVM
   version that is reclassified on refresh records the refreshing session's `TimeZone`.
   `openivm_compile_with_facts` plans under the recorded `TimeZone`, but an external executor
-  must also run the program under it.
+  must also run the program under it. ICU reads these casts in the session's `Calendar` too, so
+  the zone is recorded only for a view created under the Gregorian calendar (the default), and
+  its refreshes pin that calendar with the zone. A view created under another `Calendar`
+  records no `TimeZone`: it refreshes under the refreshing session's `TimeZone` and `Calendar`,
+  and a projection that depends on them uses full refresh.
 
 - **Refresh after overlapping native writes inside an explicit transaction.** A native
   refresh that runs in the caller's transaction reports a conflict if another connection

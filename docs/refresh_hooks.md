@@ -64,7 +64,8 @@ The examples below register hooks by selecting the key this way. A hook row whos
   transactions. A hook that changes the session's collation (`SET SESSION default_collation`)
   does not change how any view in the refresh is maintained.
 - **TimeZone:** the same holds for `TimeZone`: a view's statements run under the `TimeZone` it was
-  created with, and hooks run under the refreshing session's.
+  created with (and the Gregorian `Calendar`; a view created under another calendar records no
+  zone), and hooks run under the refreshing session's `TimeZone` and `Calendar`.
 
 ## Examples
 
