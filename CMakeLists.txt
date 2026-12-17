@@ -29,6 +29,7 @@ set(EXTENSION_SOURCES
     src/core/metadata_location.cpp
     src/core/refresh_metadata.cpp
     src/core/published_view.cpp
+    src/core/attachment_uses.cpp
     src/core/incremental_checker.cpp
     src/core/spark_expression_marker.cpp
     src/core/plan_rewrite.cpp

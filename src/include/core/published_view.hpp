@@ -87,9 +87,8 @@ private:
 
 // The statement that pins `published` to a snapshot holding the committed maintenance table. `reservation`
 // protects that snapshot from expiry until the statement has committed. With `committed_attachment`, the id of
-// the attachment that committed the maintenance table, `con` is in the transaction that runs the statement:
-// the snapshot is read from that attachment, which the transaction keeps, and the call fails when `catalog` now
-// names another one.
+// the attachment that committed the maintenance table, the call fails when `catalog` names another one: in the
+// transaction of `con` that runs the statement, which keeps that attachment, or now when `con` has none.
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
                                    const string &data_table, const string &query,
                                    PublicationPinReservation &reservation,

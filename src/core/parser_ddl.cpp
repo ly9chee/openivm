@@ -1,5 +1,6 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/attachment_uses.hpp"
 #include "core/client_stack.hpp"
 #include "core/mv_profiler.hpp"
 
@@ -441,9 +442,17 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	// The program to archive, as compiled, and the SQL each executor operation ran.
 	vector<string> archive_statements;
 	unordered_map<string, string> executed_operations;
+	// The attachments CREATE planning used (see QueryAttachmentUses); DETACH of them is refused meanwhile.
+	auto attachment_uses = QueryAttachmentUses::TryGet(context);
 	auto run_cleanup = [&]() {
 		if (!conn->context->transaction.IsAutoCommit()) {
 			conn->Rollback();
+		}
+		// Cleanup drops by name: never in a database attached under a name since planning.
+		if (attachment_uses && !attachment_uses->Unchanged()) {
+			Printer::Print("OpenIVM retained staged objects because a catalog of the materialized view was detached or "
+			               "attached again");
+			return;
 		}
 		for (const auto &cleanup : cleanup_ddl) {
 			if (lifecycle_leases && !lifecycle_leases->CanCleanup()) {
@@ -573,8 +582,10 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 				fail_ddl("malformed snapshot-publication payload");
 			}
 			try {
-				auto publication_sql =
-				    BuildSnapshotPublicationSQL(*conn, fields[0], fields[1], fields[2], fields[3], publication_pins);
+				// On the attachment planning used, which committed the maintenance table.
+				auto publication_sql = BuildSnapshotPublicationSQL(
+				    *conn, fields[0], fields[1], fields[2], fields[3], publication_pins,
+				    attachment_uses ? attachment_uses->Attachment(fields[0]) : optional_idx());
 				executed_operations[q] = publication_sql;
 				pending_ddl.push_back(std::move(publication_sql));
 			} catch (std::exception &ex) {

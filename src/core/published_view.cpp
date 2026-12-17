@@ -1,4 +1,5 @@
 #include "core/published_view.hpp"
+#include "core/attachment_uses.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
@@ -342,6 +343,14 @@ static ExpirySelection SelectExpiredSnapshots(ClientContext &context, const Boun
 	return result;
 }
 
+// Keeps the attachment `expiry` bound to until the end of the query that calls it: it selects snapshots and reads
+// pins on other connections, by the catalog's name, before the call itself runs.
+static void UseExpiryAttachment(ClientContext &context, const BoundExpiry &expiry) {
+	QueryAttachmentUses::Get(context)
+	    .Use(context, "run " + string(EXPIRE_SNAPSHOTS_FUNCTION) + " on it")
+	    .Add(expiry.catalog, expiry.attachment);
+}
+
 // Whether a call binds to DuckLake's ducklake_expire_snapshots, resolved as the binder resolves it. A
 // schema-qualified name, or a macro in a schema of the search path, names another function.
 static bool IsExpireSnapshotsCall(ClientContext &context, const ParsedExpression &expression) {
@@ -396,6 +405,8 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	if (!expiry) {
 		return;
 	}
+	// Until the call has run, DETACH of the attachment it bound to is refused.
+	UseExpiryAttachment(input.context, *expiry);
 	// Expire DuckLake's selection minus the pinned snapshots, in the attachment the call bound to: the caller's
 	// transaction resolves the name to it again.
 	auto selection = SelectExpiredSnapshots(input.context, *expiry);
@@ -432,6 +443,7 @@ void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatemen
 		if (expiry.IsDryRun()) {
 			return;
 		}
+		UseExpiryAttachment(input.context, expiry);
 		auto selection = SelectExpiredSnapshots(input.context, expiry);
 		for (auto id : selection.selected) {
 			if (selection.pinned.count(id)) {
@@ -451,9 +463,16 @@ string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const
 	idx_t attachment;
 	if (committed_attachment.IsValid()) {
 		// The transaction keeps the attachment it resolves the name to here, and its reads and the publication
-		// all go to it.
-		D_ASSERT(con.context->transaction.HasActiveTransaction());
-		auto attached = DatabaseManager::Get(*con.context).GetDatabase(*con.context, Identifier(catalog));
+		// all go to it. Without a transaction, the name must name it now.
+		auto &manager = DatabaseManager::Get(*con.context);
+		shared_ptr<AttachedDatabase> current;
+		optional_ptr<AttachedDatabase> attached;
+		if (con.context->transaction.HasActiveTransaction()) {
+			attached = manager.GetDatabase(*con.context, Identifier(catalog));
+		} else {
+			current = manager.GetDatabase(Identifier(catalog));
+			attached = current.get();
+		}
 		if (!attached || attached->oid != committed_attachment.GetIndex()) {
 			throw CatalogException("Could not publish '%s': DuckLake catalog '%s' was detached or attached again "
 			                       "after the refresh committed its data. The next refresh recomputes the view.",

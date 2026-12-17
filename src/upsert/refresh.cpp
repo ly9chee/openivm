@@ -1,5 +1,6 @@
 #include "upsert/refresh.hpp"
 #include "core/mv_profiler.hpp"
+#include "core/attachment_uses.hpp"
 
 #include "core/compiled_sql_archive.hpp"
 #include "core/incremental_checker.hpp"
@@ -58,7 +59,7 @@ namespace duckdb {
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const RefreshTarget &target, DeltaActivityResult *active_activity,
-                                optional_idx attachment, const optional<string> &full_refresh_plan = {});
+                                const AttachmentUse &uses, const optional<string> &full_refresh_plan = {});
 
 // User-facing "schema.name" for error messages; view_key is the internal storage key.
 static string DisplayViewName(RefreshMetadata &metadata, const string &view_schema_name, const string &view_key) {
@@ -684,10 +685,11 @@ static optional_idx CatalogAttachment(DatabaseInstance &db, const string &catalo
 	return attached ? optional_idx(attached->oid) : optional_idx();
 }
 
-// A cross-system refresh stays on the attachment its view's catalog named when the refresh started: another
-// connection can detach the name and attach another lake under it meanwhile. The refresh then stops rather than
-// read, write or publish there. A data transaction that resolved the other lake rolls back; an interruption marker
-// already committed stays set, so the next refresh recomputes the view.
+// A cross-system refresh stays on the attachment its view's catalog named when the refresh started. The refresh
+// holds it in an AttachmentUse, so DETACH of it is refused until the refresh ends. Were the name detached and
+// attached again as another lake anyway, the refresh stops rather than read, write or publish there. A data
+// transaction that resolved the other lake rolls back; an interruption marker already committed stays set, so the
+// next refresh recomputes the view.
 static void RequireRefreshAttachment(DatabaseInstance &db, const string &catalog, optional_idx attachment,
                                      const string &display_name, optional_ptr<Connection> con = nullptr) {
 	if (!attachment.IsValid()) {
@@ -704,15 +706,22 @@ static void RequireRefreshAttachment(DatabaseInstance &db, const string &catalog
 	}
 }
 
+// The attachment of a cross-system view's catalog that its refresh checks (see RequireRefreshAttachment): the one
+// the refresh, or the cascade it belongs to, uses. Invalid for a view whose data and metadata commit in one
+// transaction.
+static optional_idx RefreshAttachment(const RefreshTarget &target, const AttachmentUse &uses) {
+	return target.cross_system ? uses.Attachment(target.view_catalog_name) : optional_idx();
+}
+
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
 // Returns false when the refresh was deferred: nothing was read, written or checkpointed.
-// `attachment` is the attachment of the view's catalog when the refresh started, for a cross-system view; invalid
-// for a view whose data and metadata commit in one transaction.
+// `uses` holds the attachments of the refresh (see AttachmentUse); the attempt adds its sources' catalogs.
 static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
                                const string &after_hook, idx_t attempt, bool allow_reclassification,
-                               bool allow_plan_cache, optional_idx attachment) {
+                               bool allow_plan_cache, AttachmentUse &uses) {
+	const auto attachment = RefreshAttachment(target, uses);
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &vn = target.view_name;
@@ -738,6 +747,12 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	// It follows the lease: until then another client sharing remote metadata may refresh or replace
 	// the view. The lease is re-entrant, so it nests under the one RefreshNodeWithHooks holds.
 	auto view_record = probe_meta.LoadView(vn);
+	if (view_record) {
+		// Before anything reads a source: a DETACH of a source's catalog is refused from here on.
+		for (auto &source : probe_meta.GetDeltaSources(vn, view_catalog_name, view_schema_name)) {
+			uses.Add(source.catalog_name);
+		}
+	}
 	const bool reclassified = allow_reclassification && view_record &&
 	                          TryReclassifyView(context, probe_con, probe_meta, metadata_location, *view_record,
 	                                            view_catalog_name, view_schema_name);
@@ -751,8 +766,9 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	InjectConcurrentCommit(context, "concurrent_commit_before_pin", attempt);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
-	// The pins were read by the catalog's name.
+	// The pins were read by the catalogs' names.
 	RequireRefreshAttachment(*context.db, view_catalog_name, attachment, display_name);
+	uses.Require();
 	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such
 	// commit the pin includes is visible here, whichever client made it. One made after the pin fails the
 	// source check of this attempt, and the retry reads the marker.
@@ -817,7 +833,7 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		auto delta_check_start = std::chrono::steady_clock::now();
 		// The shortcut advances DuckLake watermarks, which only the lease holder may do.
 		lease.Require(display_name);
-		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, attachment, skippable_plan)) {
+		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, uses, skippable_plan)) {
 			profiler.AddStep("check_empty_delta", delta_check_start, "no pending source changes");
 			profiler.AddTotal();
 			profiler.Flush();
@@ -1600,16 +1616,15 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 }
 
-// Returns false when the refresh was deferred (see RefreshViewAttempt). `attachment` is the attachment of the
-// view's catalog when the refresh started, for a cross-system view.
+// Returns false when the refresh was deferred (see RefreshViewAttempt).
 static bool RefreshViewSerialized(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
-                                  const string &after_hook, bool allow_reclassification, optional_idx attachment) {
+                                  const string &after_hook, bool allow_reclassification, AttachmentUse &uses) {
 	bool allow_plan_cache = true;
 	idx_t attempt = 0;
 	while (true) {
 		try {
 			return RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification,
-			                          allow_plan_cache, attachment);
+			                          allow_plan_cache, uses);
 		} catch (const RefreshPlanCachePrepareException &) {
 			allow_plan_cache = false;
 		} catch (ConcurrentSourceChangeException &ex) {
@@ -1654,10 +1669,10 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 	return target;
 }
 
-// `attachment` is the attachment of the view's catalog when the refresh started (see RequireRefreshAttachment).
+// `uses` holds the attachments of the refresh (see RequireRefreshAttachment).
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const RefreshTarget &target, DeltaActivityResult *active_activity,
-                                optional_idx attachment, const optional<string> &full_refresh_plan) {
+                                const AttachmentUse &uses, const optional<string> &full_refresh_plan) {
 	const auto &view_name = target.view_name;
 	// An explicit recompute is also a repair path when no source deltas were captured.
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
@@ -1699,9 +1714,10 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		}
 	}
 
-	// The snapshots were read by the catalog's name.
-	RequireRefreshAttachment(*context.db, target.view_catalog_name, attachment,
+	// The snapshots were read by the catalogs' names.
+	RequireRefreshAttachment(*context.db, target.view_catalog_name, RefreshAttachment(target, uses),
 	                         DisplayViewName(metadata, target.view_schema_name, view_name));
+	uses.Require();
 	for (auto &advance : activity.ducklake_snapshot_advances) {
 		if (advance.snapshot_id >= 0) {
 			metadata.UpdateDuckLakeRefreshMetadata(view_name, advance.table_name, advance.snapshot_id,
@@ -1790,11 +1806,14 @@ static bool AfterHookNeedsStaging(Connection &con, const string &hook_sql, const
 	return false;
 }
 
-static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const RefreshTarget &target) {
+// `uses` holds the attachments of the whole refresh: a cascade's later nodes stay on the attachments its first node
+// used (see AttachmentUse::Add).
+static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const RefreshTarget &target,
+                                 AttachmentUse &uses) {
 	const auto &view_name = target.view_name;
-	// The refresh, its empty-delta check and its retries stay on this attachment (see RequireRefreshAttachment).
-	const auto attachment =
-	    target.cross_system ? CatalogAttachment(*context.db, target.view_catalog_name) : optional_idx();
+	// The refresh, its empty-delta check, its hooks and its retries stay on these attachments.
+	uses.Add(target.view_catalog_name);
+	uses.Add(target.attached_db_catalog_name);
 	RefreshMetadata metadata(con);
 	// Only hook paths and their errors name the view; plain refreshes skip the metadata read.
 	auto display_name = [&]() {
@@ -1828,8 +1847,14 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	vector<SourceView> sources;
 	if (has_refresh_hook) {
 		// A deferred refresh runs none of its hooks. RefreshViewAttempt repeats the check for the refresh itself.
-		auto view_record = RefreshMetadata(con).LoadView(view_name);
+		RefreshMetadata record_metadata(con);
+		auto view_record = record_metadata.LoadView(view_name);
 		if (view_record) {
+			// The empty-delta check below reads the sources before RefreshViewAttempt does.
+			for (auto &source :
+			     record_metadata.GetDeltaSources(view_name, target.view_catalog_name, target.view_schema_name)) {
+				uses.Add(source.catalog_name);
+			}
 			sources = SourceViews(*view_record, target.view_catalog_name);
 			if ((hook_mode == "before" &&
 			     !LeaseSourceViews(context, con, sources, location, display_name(), source_leases)) ||
@@ -1888,7 +1913,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	}
 	// An interrupted view must recompute even without pending deltas, or its marker stays set.
 	bool skip_current_node = has_refresh_hook && !pending_after_hook && !metadata.IsRefreshInProgress(view_name) &&
-	                         TrySkipEmptyRefresh(context, metadata, con, target, nullptr, attachment);
+	                         TrySkipEmptyRefresh(context, metadata, con, target, nullptr, uses);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
 			require_source_leases();
@@ -1901,7 +1926,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		if (hook_mode != "replace" &&
 		    !RefreshViewSerialized(context, target, !has_refresh_hook || pending_after_hook,
 		                           !staged_after_hook && hook_mode == "after" ? hook_sql : "",
-		                           !has_refresh_hook && context.transaction.IsAutoCommit(), attachment)) {
+		                           !has_refresh_hook && context.transaction.IsAutoCommit(), uses)) {
 			// A source view was interrupted after the check above. The refresh did not run, so no after-hook
 			// is owed for it; one still pending from an earlier refresh stays pending.
 			if (staged_after_hook) {
@@ -1919,6 +1944,11 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		}
 
 		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace")) {
+			// The hook names the view's catalog: it runs on the attachment the refresh published to, or a staged
+			// after-hook stays pending.
+			RequireRefreshAttachment(*context.db, target.view_catalog_name, RefreshAttachment(target, uses),
+			                         display_name());
+			uses.Require();
 			run_hook();
 			if (staged_after_hook) {
 				mark_after_hook(false);
@@ -2112,6 +2142,21 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 	}
 }
 
+// What a refresh does, for the error that refuses a DETACH meanwhile: "refresh materialized view 'dl.sales'".
+static string RefreshOperation(const FunctionParameters &parameters, bool pipeline) {
+	vector<string> names;
+	for (auto &value : parameters.values) {
+		names.push_back(value.IsNull() ? "NULL" : StringValue::Get(value));
+	}
+	if (pipeline) {
+		return "run refresh_pipeline('" + StringUtil::Join(names, "', '") + "')";
+	}
+	if (names.size() > 1) {
+		names = {names.front(), names[1], names.back()};
+	}
+	return "refresh materialized view '" + StringUtil::Join(names, ".") + "'";
+}
+
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
@@ -2124,6 +2169,11 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	// owner so delta capture re-enters the gate instead of waiting on its caller.
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
 	auto target = ParseRefreshTarget(context, con, parameters, pipeline);
+	// Every node, hook and retry of this refresh stays on the attachments it uses: DETACH of one is refused until the
+	// refresh ends, successfully or not.
+	AttachmentUse uses(*context.db, RefreshOperation(parameters, pipeline));
+	uses.Add(target.view_catalog_name);
+	uses.Add(target.attached_db_catalog_name);
 
 	// A newly configured openivm_metadata_schema takes effect for this refresh.
 	RefreshMetadata::PrepareMetadataSchema(context, target.view_catalog_name, false);
@@ -2131,6 +2181,8 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	// Only external data catalogs need a separate native metadata transaction.
 	auto metadata_catalog = SqlUtils::RequireCurrentDatabase(con, "OpenIVM could not resolve metadata catalog: %s");
 	target.cross_system = !target.view_catalog_name.empty() && metadata_catalog != target.view_catalog_name;
+	uses.Add(metadata_catalog);
+	uses.Add(pipeline_metadata_location.catalog);
 
 	RefreshMetadata metadata(con);
 	if (!pipeline && parameters.values.size() > 1) {
@@ -2172,7 +2224,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 				continue;
 			}
 			flush_skipped_profiles();
-			RefreshNodeWithHooks(context, con, target.ForView(con, node));
+			RefreshNodeWithHooks(context, con, target.ForView(con, node), uses);
 		}
 		flush_skipped_profiles();
 		return;
@@ -2182,7 +2234,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	// Cascaded nodes run their hooks exactly like the named view.
 	for (auto &node : order) {
 		OPENIVM_DEBUG_PRINT("[CASCADE] Refreshing '%s'\n", node.c_str());
-		RefreshNodeWithHooks(context, con, node == target.view_name ? target : target.ForView(con, node));
+		RefreshNodeWithHooks(context, con, node == target.view_name ? target : target.ForView(con, node), uses);
 	}
 }
 

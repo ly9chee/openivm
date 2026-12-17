@@ -561,10 +561,10 @@ CREATE OR REPLACE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*)
 snapshot-published materialized view with dependent views
 
 # ==========================================
-# Another connection attaches another lake under the view's catalog name after the refresh chose the snapshot
-# to publish. The publication still goes to the lake that committed the refresh's data. The other lake is a copy
-# of the metadata from before the refresh, with one more snapshot, so it has the same maintenance table and the
-# snapshot id the refresh publishes.
+# Another connection cannot detach the lake of a running refresh or CREATE MATERIALIZED VIEW, nor attach another lake
+# under its name: the DETACH is refused, and the refresh or CREATE completes in the lake it started in. Lake B is a
+# copy of lake A's metadata with one more row in `other`, so it holds the same maintenance tables, publications and
+# snapshot ids.
 # ==========================================
 
 statement ok
@@ -573,9 +573,8 @@ CREATE TABLE swap.src(id INTEGER, k INTEGER, v INTEGER);
 INSERT INTO swap.src SELECT i, i % 5, i FROM range(100) t(i);
 CREATE TABLE swap.other(x INTEGER);
 CREATE MATERIALIZED VIEW swap.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM swap.src GROUP BY k;
-
-statement ok
-INSERT INTO swap.src VALUES (200, 1, 1000);
+CREATE MATERIALIZED VIEW swap.child AS SELECT k, s FROM swap.totals WHERE s > 0;
+CREATE MATERIALIZED VIEW native_over_swap AS SELECT k, SUM(v) AS s FROM swap.src GROUP BY k;
 
 statement ok
 ATTACH '__TEST_DIR__/publication_swap_b.ducklake' AS swap_b_metadata;
@@ -585,61 +584,97 @@ DETACH swap_b_metadata;
 statement ok
 ATTACH 'ducklake:__TEST_DIR__/publication_swap_b.ducklake' AS swap_b (DATA_PATH '__TEST_DIR__/publication_swap_files');
 INSERT INTO swap_b.other VALUES (1);
-CREATE TABLE swap_b_pin AS
-SELECT regexp_extract(sql, 'AT \(VERSION => (\d+)\)', 1)::BIGINT AS pin FROM duckdb_views()
-WHERE database_name='swap_b' AND starts_with(view_name, 'openivm_visible_');
-CREATE TABLE swap_b_snapshot AS SELECT max(snapshot_id) AS id FROM swap_b.snapshots();
-CREATE TABLE swap_b_rows AS SELECT * FROM swap_b.totals;
 DETACH swap_b;
 
-query I
-SELECT (SELECT id FROM swap_b_snapshot) = (SELECT max(snapshot_id) FROM swap.snapshots()) + 1;
-----
-true
+# Every view equals its query, and `swap` is lake A (whose `other` is empty).
+statement ok
+CREATE MACRO swap_mismatches() AS TABLE
+SELECT 'totals' AS mv, count(*) AS n FROM (
+  (SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals))
+UNION ALL SELECT 'child', count(*) FROM (
+  (SELECT * FROM swap.child EXCEPT ALL SELECT k, SUM(v) FROM swap.src GROUP BY k HAVING SUM(v) > 0)
+  UNION ALL (SELECT k, SUM(v) FROM swap.src GROUP BY k HAVING SUM(v) > 0 EXCEPT ALL SELECT * FROM swap.child))
+UNION ALL SELECT 'native_over_swap', count(*) FROM (
+  (SELECT * FROM native_over_swap EXCEPT ALL SELECT k, SUM(v) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM native_over_swap))
+UNION ALL SELECT 'other', count(*) FROM swap.other;
 
 statement ok
 SET openivm_test_concurrent_sql = 'DETACH swap; ATTACH ''ducklake:__TEST_DIR__/publication_swap_b.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
 
 statement ok
+SET openivm_test_concurrent_sql_error = 'Cannot DETACH ''swap'': OpenIVM is using it to refresh materialized view ''swap.totals''. Retry after that has finished.';
+
+# At each point of the refresh, before the pins, after the data commit and before the publication, the DETACH fails.
+# The refresh of the parent and of its dependent child completes in lake A, and B's copy of the views stays untouched.
+foreach point concurrent_commit_before_pin concurrent_commit_after_data concurrent_commit_before_publication
+
+statement ok
+INSERT INTO swap.src VALUES (200 + (SELECT count(*) FROM swap.src), 1, 1000);
+
+statement ok
+SET openivm_test_fail_point = '{point}';
+
+statement ok
+PRAGMA refresh('swap.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
+
+query TI
+SELECT * FROM swap_mismatches() WHERE n <> 0 AND mv <> 'native_over_swap';
+----
+
+statement ok
+RESET openivm_test_fail_point;
+
+endloop
+
+# A staged after-hook writes to lake A, which the refresh published to, and is no longer pending.
+statement ok
+INSERT INTO openivm_refresh_hooks VALUES ('__openivm_mv_73776170_6d61696e_746f74616c73_', 'INSERT INTO swap.other SELECT count(*) FROM swap.totals', 'after');
+INSERT INTO swap.src VALUES (300, 2, 1000);
 SET openivm_test_fail_point = 'concurrent_commit_before_publication';
 
 statement ok
 PRAGMA refresh('swap.totals');
 
-# The lake attached meanwhile keeps its publication.
-query I
-SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT * FROM swap_b_rows)
-  UNION ALL (SELECT * FROM swap_b_rows EXCEPT ALL SELECT * FROM swap.totals));
-----
-0
-
-query I
-SELECT regexp_extract(sql, 'AT \(VERSION => (\d+)\)', 1)::BIGINT = (SELECT pin FROM swap_b_pin) FROM duckdb_views()
-WHERE database_name='swap' AND starts_with(view_name, 'openivm_visible_');
-----
-true
-
-statement ok
-RESET openivm_test_fail_point;
-
-statement ok
-RESET openivm_test_concurrent_sql;
-
-statement ok
-DETACH swap;
-
-statement ok
-ATTACH 'ducklake:__TEST_DIR__/publication_swap_a.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
-
-# The lake that committed the refresh publishes it.
 query I
 SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
   UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
 ----
 0
 
+query I
+SELECT x FROM swap.other;
+----
+5
+
+query I
+SELECT pending_after_hook FROM openivm_views WHERE view_sql_name = 'totals' AND view_catalog = 'swap';
+----
+false
+
 statement ok
-INSERT INTO swap.src VALUES (201, 2, 1000);
+RESET openivm_test_fail_point;
+DELETE FROM openivm_refresh_hooks WHERE view_name = '__openivm_mv_73776170_6d61696e_746f74616c73_';
+DELETE FROM swap.other;
+
+query TI
+SELECT * FROM swap_mismatches() WHERE n <> 0 AND mv <> 'native_over_swap';
+----
+
+# ATTACH OR REPLACE of the name is refused the same way. A plain ATTACH under the name fails, as the name is taken:
+# only a refused DETACH could free it.
+statement ok
+SET openivm_test_concurrent_sql = 'ATTACH OR REPLACE ''ducklake:__TEST_DIR__/publication_swap_b.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
+SET openivm_test_concurrent_sql_error = 'Cannot ATTACH OR REPLACE ''swap'': OpenIVM is using it to refresh materialized view ''swap.totals''';
+INSERT INTO swap.src VALUES (301, 3, 1000);
+SET openivm_test_fail_point = 'concurrent_commit_after_data';
 
 statement ok
 PRAGMA refresh('swap.totals');
@@ -650,152 +685,104 @@ SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), CO
 ----
 0
 
-# The other lake is attached between the data commit and the publication: the refresh fails rather than verify
-# its sources, publish or retry in it, and the interrupted refresh is recomputed in the lake that committed it.
 statement ok
-INSERT INTO swap.src VALUES (202, 3, 1000);
+SET openivm_test_concurrent_sql = 'ATTACH ''ducklake:__TEST_DIR__/publication_swap_b.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
+SET openivm_test_concurrent_sql_error = 'database with name "swap" already exists';
+INSERT INTO swap.src VALUES (302, 4, 1000);
 
+statement ok
+PRAGMA refresh('swap.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
+
+query TI
+SELECT * FROM swap_mismatches() WHERE n <> 0 AND mv <> 'native_over_swap';
+----
+
+statement ok
+RESET openivm_test_fail_point;
+
+# A native view over a source in the lake: the refresh uses the source's lake too. Without the refusal, an empty
+# delta probe in lake B would have moved the watermark past the insert into A.
 statement ok
 SET openivm_test_concurrent_sql = 'DETACH swap; ATTACH ''ducklake:__TEST_DIR__/publication_swap_b.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
-
-statement ok
-SET openivm_test_fail_point = 'concurrent_commit_after_data';
-
-statement error
-PRAGMA refresh('swap.totals');
-----
-was detached or attached again
-
-statement ok
-RESET openivm_test_fail_point;
-
-statement ok
-RESET openivm_test_concurrent_sql;
-
-query I
-SELECT regexp_extract(sql, 'AT \(VERSION => (\d+)\)', 1)::BIGINT = (SELECT pin FROM swap_b_pin) FROM duckdb_views()
-WHERE database_name='swap' AND starts_with(view_name, 'openivm_visible_');
-----
-true
-
-statement ok
-DETACH swap;
-
-statement ok
-ATTACH 'ducklake:__TEST_DIR__/publication_swap_a.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'totals' AND view_catalog = 'swap';
-----
-true
-
-statement ok
-PRAGMA refresh('swap.totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
-  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
-----
-0
-
-# The lake attached after the data commit is at the snapshot the refresh pinned and has no publication view. The
-# refresh neither reads its source check nor its publication mode from that lake: it stops, and the lake that
-# committed the data keeps its interruption marker.
-statement ok
-ATTACH '__TEST_DIR__/publication_swap_c.ducklake' AS swap_c_metadata;
-COPY FROM DATABASE __ducklake_metadata_swap TO swap_c_metadata;
-DETACH swap_c_metadata;
-
-statement ok
-ATTACH 'ducklake:__TEST_DIR__/publication_swap_c.ducklake' AS swap_c (DATA_PATH '__TEST_DIR__/publication_swap_files');
-DROP VIEW swap_c.main.openivm_visible___openivm_mv_73776170_6d61696e_746f74616c73_;
-CREATE TABLE swap_c_snapshot AS SELECT max(snapshot_id) AS id FROM swap_c.snapshots();
-DETACH swap_c;
-
-statement ok
-INSERT INTO swap.src VALUES (203, 4, 1000);
-
-query I
-SELECT (SELECT id FROM swap_c_snapshot) = (SELECT max(snapshot_id) FROM swap.snapshots());
-----
-true
-
-statement ok
-SET openivm_test_concurrent_sql = 'DETACH swap; ATTACH ''ducklake:__TEST_DIR__/publication_swap_c.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
-
-statement ok
-SET openivm_test_fail_point = 'concurrent_commit_after_data';
-
-statement error
-PRAGMA refresh('swap.totals');
-----
-was detached or attached again
-
-statement ok
-RESET openivm_test_fail_point;
-
-statement ok
-RESET openivm_test_concurrent_sql;
-
-statement ok
-DETACH swap;
-
-statement ok
-ATTACH 'ducklake:__TEST_DIR__/publication_swap_a.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'totals' AND view_catalog = 'swap';
-----
-true
-
-statement ok
-PRAGMA refresh('swap.totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
-  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
-----
-0
-
-# The other lake is attached before the refresh pins its sources. It is a copy of this lake from before a source
-# insert, with later snapshots that change no source, so the refresh would find no pending changes there and move
-# the watermarks past the insert. It stops instead.
-statement ok
-ATTACH '__TEST_DIR__/publication_swap_d.ducklake' AS swap_d_metadata;
-COPY FROM DATABASE __ducklake_metadata_swap TO swap_d_metadata;
-DETACH swap_d_metadata;
-
-statement ok
-ATTACH 'ducklake:__TEST_DIR__/publication_swap_d.ducklake' AS swap_d (DATA_PATH '__TEST_DIR__/publication_swap_files');
-INSERT INTO swap_d.other VALUES (1);
-INSERT INTO swap_d.other VALUES (2);
-CREATE TABLE swap_d_snapshot AS SELECT max(snapshot_id) AS id FROM swap_d.snapshots();
-DETACH swap_d;
-
-statement ok
-INSERT INTO swap.src VALUES (204, 0, 1000);
-
-query I
-SELECT (SELECT id FROM swap_d_snapshot) > (SELECT max(snapshot_id) FROM swap.snapshots());
-----
-true
-
-statement ok
-SET openivm_test_concurrent_sql = 'DETACH swap; ATTACH ''ducklake:__TEST_DIR__/publication_swap_d.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
-
-statement ok
+SET openivm_test_concurrent_sql_error = 'Cannot DETACH ''swap'': OpenIVM is using it to refresh materialized view ''native_over_swap''';
 SET openivm_test_fail_point = 'concurrent_commit_before_pin';
 
-statement error
-PRAGMA refresh('swap.totals');
+statement ok
+PRAGMA refresh('native_over_swap');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM native_over_swap EXCEPT ALL SELECT k, SUM(v) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM native_over_swap));
 ----
-was detached or attached again
+0
+
+query TI
+SELECT * FROM swap_mismatches() WHERE n <> 0;
+----
+
+statement ok
+RESET openivm_test_fail_point;
+
+# CREATE and CREATE OR REPLACE: the DETACH after the staged program has committed the view's tables and published it
+# is refused, and the view and its cleanup stay in lake A.
+statement ok
+SET openivm_test_concurrent_sql_error = 'Cannot DETACH ''swap'': OpenIVM is using it to create materialized view ''swap.sales''';
+SET openivm_test_fail_point = 'concurrent_commit_before_create_watermarks';
+
+statement ok
+CREATE MATERIALIZED VIEW swap.sales AS SELECT k, COUNT(*) AS c FROM swap.src GROUP BY k;
+
+statement ok
+SET openivm_test_concurrent_sql_error = 'Cannot DETACH ''swap'': OpenIVM is using it to replace materialized view ''swap.sales''';
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW swap.sales AS SELECT k, COUNT(*) AS c, MAX(v) AS m FROM swap.src GROUP BY k;
 
 statement ok
 RESET openivm_test_fail_point;
 
 statement ok
+INSERT INTO swap.src VALUES (303, 0, 5000);
+
+statement ok
+PRAGMA refresh('swap.sales');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.sales EXCEPT ALL SELECT k, COUNT(*), MAX(v) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, COUNT(*), MAX(v) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.sales));
+----
+0
+
+statement ok
 RESET openivm_test_concurrent_sql;
+
+statement ok
+RESET openivm_test_concurrent_sql_error;
+
+# Once the refreshes have ended, DETACH works again; also after a refresh that failed.
+statement ok
+DETACH swap;
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_a.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
+
+statement ok
+INSERT INTO swap.src VALUES (304, 1, 1000);
+SET openivm_test_fail_point = 'data_statement_error';
+
+statement error
+PRAGMA refresh('swap.totals');
+----
+data_statement_error
+
+statement ok
+RESET openivm_test_fail_point;
 
 statement ok
 DETACH swap;
@@ -809,5 +796,35 @@ PRAGMA refresh('swap.totals');
 query I
 SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
   UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
+
+statement ok
+PRAGMA refresh('native_over_swap');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM native_over_swap EXCEPT ALL SELECT k, SUM(v) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM native_over_swap));
+----
+0
+
+query TI
+SELECT * FROM swap_mismatches() WHERE n <> 0;
+----
+
+# Lake B kept its copy of the views: no refresh or CREATE above reached it.
+statement ok
+DETACH swap;
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_b.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
+
+query III
+SELECT (SELECT count(*) FROM swap.other), (SELECT count(*) FROM swap.src), (SELECT SUM(c) FROM swap.totals);
+----
+1	100	100
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = 'swap' AND view_name = 'sales';
 ----
 0

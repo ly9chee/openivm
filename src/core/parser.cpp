@@ -5,6 +5,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
+#include "core/attachment_uses.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
@@ -283,6 +284,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	ParserExtensionPlanResult result;
 
 	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
+	// Planning and the staged program read and write the view's catalog, its metadata and its sources by name, in
+	// several transactions: DETACH of them is refused until this statement ends.
+	auto &attachment_use =
+	    QueryAttachmentUses::Get(context).Use(context, string(parse_data_ref.is_replace ? "replace" : "create") +
+	                                                       " materialized view '" + parse_data_ref.target_name + "'");
+	attachment_use.Add(target.catalog_name);
 	// Apply a newly configured metadata schema before reading metadata: move existing
 	// metadata there, or create it for a catalog's first materialized view.
 	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, true);
@@ -294,6 +301,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	MetadataLocator::RejectExplicitTransaction(context, metadata_location, target.catalog_name,
 	                                           "CREATE MATERIALIZED VIEW");
 	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
+	attachment_use.Add(metadata_location.catalog);
 
 	bool remote_metadata = metadata_location.explicit_placement && !metadata_location.IsNative();
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
@@ -814,6 +822,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		StripPublicationModifiers(context, analysis_query, analysis_names, analysis_suffix, analysis_order);
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone);
+	for (const auto &entry : facts.source_table_info) {
+		attachment_use.Add(entry.second.catalog_name);
+	}
+	for (const auto &entry : facts.ducklake_table_info) {
+		attachment_use.Add(entry.second.catalog_name);
+	}
 	if (has_query_dependent_binding) {
 		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");

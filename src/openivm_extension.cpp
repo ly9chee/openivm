@@ -25,6 +25,7 @@
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "core/parser.hpp"
+#include "core/attachment_uses.hpp"
 #include "core/published_view.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
@@ -397,6 +398,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	snapshot_retention.pre_bind_function = RetainPublicationSnapshotsBeforeExpiry;
 	snapshot_retention.post_bind_function = VerifyExpiryRetainsPublications;
 	PlannerExtension::Register(db_config, std::move(snapshot_retention));
+	// DETACH of an attachment a refresh, CREATE or expiry uses is refused (see AttachmentUseRegistry).
+	PlannerExtension attachment_guard;
+	attachment_guard.post_bind_function = QueryAttachmentUses::GuardDetach;
+	PlannerExtension::Register(db_config, std::move(attachment_guard));
 	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 

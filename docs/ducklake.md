@@ -329,9 +329,8 @@ for the rewrite. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
 `ducklake_expire_snapshots` or a call with parameters (`$1`, `$name`), is refused
 if it would remove a pinned snapshot; a dry run of such a call lists DuckLake's
 own selection, pinned snapshots included. OpenIVM reads the pins from the attachment's
-catalog, also for a lake attached `HIDDEN`, and the call fails if another
-connection detaches the lake or attaches another one under its name while the
-call selects its snapshots. A dry run (`dry_run => true`) lists the snapshots the
+catalog, also for a lake attached `HIDDEN`; another connection cannot detach the
+lake while the call runs (see [DETACH while a refresh runs](#detach-while-a-refresh-runs)). A dry run (`dry_run => true`) lists the snapshots the
 call would expire and holds back no refresh. A reader's open transaction keeps the
 result it started with across expiry. As with plain DuckLake tables, file cleanup can delete
 files that only such a transaction still reads, so keep `delete_older_than`
@@ -350,6 +349,29 @@ perform publication, and Spark does not use snapshot publication.
 `SET openivm_snapshot_publication = false` before CREATE keeps the physical copy,
 for example for a parent that will be replaced in place while it has dependent
 views. The setting affects future creation, not existing MVs.
+
+## DETACH while a refresh runs
+
+A refresh, `CREATE MATERIALIZED VIEW` and `CREATE OR REPLACE`, and an intercepted
+`ducklake_expire_snapshots` read and write their catalogs by name, in several
+transactions and on several connections. While one runs, `DETACH` of a database it
+uses (the view's catalog, every source's catalog and the metadata catalog) is
+refused, from any connection:
+
+```
+Catalog Error: Cannot DETACH 'dl': OpenIVM is using it to refresh materialized view 'dl.sales'. Retry after that has finished.
+```
+
+`ATTACH OR REPLACE` under such a name is refused the same way; a plain `ATTACH`
+cannot take the name while the database is attached. A refresh holds its
+attachments until it ends, cascade and hooks included, whether it succeeds or
+fails, and a CREATE or expiry until its statement ends. Neither side waits: retry
+the `DETACH` once the refresh has finished. A refresh or CREATE that starts while
+a `DETACH` of one of its catalogs is running fails with an error naming the
+catalog; retry it after the `DETACH`. The refresh daemon's background refreshes
+count too, so a `DETACH` can be refused while the daemon refreshes a view of that
+lake. Only `DETACH` and `ATTACH OR REPLACE` statements are checked: an extension
+that detaches a database through DuckDB's C++ API is not.
 
 ## Limitations
 

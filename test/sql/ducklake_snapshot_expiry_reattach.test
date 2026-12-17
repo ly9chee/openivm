@@ -102,10 +102,22 @@ DETACH dl;
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/expiry_reattach_second.ducklake' AS dl (DATA_PATH '{TEST_DIR}/expiry_reattach_second_files');
 
-# Another connection attaches another lake under the name after the expiry selected its snapshots: the call
-# fails rather than apply that selection, or read pins, in the other lake.
+# Another connection cannot detach the lake, or attach another one under its name, after the expiry selected its
+# snapshots: the DETACH is refused, and the expiry completes in the lake it bound to, keeping the pin.
 statement ok
 INSERT INTO dl.src VALUES (203, 4, 1000);
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k)
+UNION ALL (SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+statement ok
+INSERT INTO dl.src VALUES (204, 0, 1000);
 
 statement ok
 CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
@@ -114,12 +126,13 @@ statement ok
 SET openivm_test_concurrent_sql = 'DETACH dl; ATTACH ''ducklake:{TEST_DIR}/expiry_reattach_third.ducklake'' AS dl (DATA_PATH ''{TEST_DIR}/expiry_reattach_third_files'')';
 
 statement ok
+SET openivm_test_concurrent_sql_error = 'Cannot DETACH ''dl'': OpenIVM is using it to run ducklake_expire_snapshots on it';
+
+statement ok
 SET openivm_test_fail_point = 'concurrent_commit_after_expiry_selection';
 
-statement error
+statement ok
 CALL ducklake_expire_snapshots('dl', older_than => now());
-----
-was detached or attached again while ducklake_expire_snapshots selected its snapshots
 
 statement ok
 RESET openivm_test_fail_point;
@@ -127,32 +140,33 @@ RESET openivm_test_fail_point;
 statement ok
 RESET openivm_test_concurrent_sql;
 
-# The selection held back no publication of the lake attached meanwhile, whose snapshot ids are lower.
 statement ok
-CREATE TABLE dl.src(id INTEGER, k INTEGER, v INTEGER);
-INSERT INTO dl.src SELECT i, i % 5, i FROM range(10) t(i);
+RESET openivm_test_concurrent_sql_error;
 
-statement ok
-CREATE MATERIALIZED VIEW dl.third_totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k;
+# The expiry ran in this lake: it removed snapshots and kept the one the publication pins, which reads the refresh
+# above and not the later insert.
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) < n FROM snapshots_before;
+----
+true
 
 query I
-SELECT SUM(s) FROM dl.third_totals;
+SELECT SUM(s) FROM dl.totals;
 ----
-45
+8950
 
-# The other lake kept every snapshot.
+# DETACH works once the expiry has ended.
 statement ok
 DETACH dl;
 
 statement ok
 ATTACH 'ducklake:{TEST_DIR}/expiry_reattach_second.ducklake' AS dl (DATA_PATH '{TEST_DIR}/expiry_reattach_second_files');
 
-query I
-SELECT SUM(s) FROM dl.totals;
-----
-5950
+statement ok
+PRAGMA refresh('dl.totals');
 
 query I
-SELECT (SELECT count(*) FROM dl.snapshots()) = n FROM snapshots_before;
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k)
+UNION ALL (SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
 ----
-true
+0
