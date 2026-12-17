@@ -234,9 +234,16 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 // source catalog, the snapshot through which the sources were checked: no source changed
 // between the pin and it, so it is as valid a watermark as the pin, and it skips the
 // refresh's own commits to its backing, delta and aux tables.
+// `transaction`, when given, is a connection in a transaction that started after the reads to verify; it then reads
+// the lakes as that transaction resolves their names.
 static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &context, const DuckLakeSourcePins &pins,
-                                                              const string &display_name) {
-	Connection con(*context.db.get());
+                                                              const string &display_name,
+                                                              optional_ptr<Connection> transaction = nullptr) {
+	optional<Connection> own_connection;
+	if (!transaction) {
+		own_connection.emplace(*context.db.get());
+	}
+	auto &con = transaction ? *transaction : *own_connection;
 	RefreshMetadata metadata(con);
 	unordered_map<string, int64_t> current;
 	for (auto &source : pins.sources) {
@@ -686,8 +693,11 @@ static void RequireRefreshAttachment(DatabaseInstance &db, const string &catalog
 	if (!attachment.IsValid()) {
 		return;
 	}
-	auto current = CatalogAttachment(db, catalog, con);
-	if (!current.IsValid() || current.GetIndex() != attachment.GetIndex()) {
+	// With `con`, also the attachment its transaction keeps for the name: the one its statements read and write.
+	auto current = CatalogAttachment(db, catalog);
+	auto in_transaction = con ? CatalogAttachment(db, catalog, con) : current;
+	if (!current.IsValid() || current.GetIndex() != attachment.GetIndex() || !in_transaction.IsValid() ||
+	    in_transaction.GetIndex() != attachment.GetIndex()) {
 		throw CatalogException("IVM refresh of '%s' stopped: catalog '%s' was detached or attached again during the "
 		                       "refresh. Retry the refresh.",
 		                       display_name, catalog);
@@ -1341,23 +1351,38 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			MetadataLocator::FailPoint(context, "after_data_commit");
 		}
 		InjectConcurrentCommit(context, "concurrent_commit_after_data", attempt);
+		// What the refresh records next, its watermarks and whether it publishes a snapshot, is read in one
+		// transaction on the attachment that committed the data.
+		optional_ptr<Connection> post_commit_reads;
+		if (cross_system) {
+			exec_con.BeginTransaction();
+			tx_open = true;
+			RequireRefreshAttachment(*context.db, view_catalog_name, attachment, display_name, exec_con);
+			post_commit_reads = exec_con;
+		}
 		if (standalone_ducklake && !source_pins.sources.empty()) {
 			// The transaction may have committed an MV snapshot after the pre-commit source
 			// check. Verify sources again before advancing their watermarks past that snapshot.
 			auto verify_start = std::chrono::steady_clock::now();
-			advance_watermarks(RequireUnchangedSources(context, source_pins, display_name));
+			advance_watermarks(RequireUnchangedSources(context, source_pins, display_name, post_commit_reads));
 			profiler.AddStep("verify_post_commit_sources", verify_start);
 		}
 		if (!sources_verified && !source_pins.sources.empty()) {
 			// DuckLake data statements committed one by one. Any source change since the pin
 			// may have been read by some of them, so the watermarks stay unwritten and the
 			// interruption marker set by meta_pre_sql makes the retry recompute the view.
-			advance_watermarks(RequireUnchangedSources(context, source_pins, display_name));
+			advance_watermarks(RequireUnchangedSources(context, source_pins, display_name, post_commit_reads));
 		}
 		// Publication tables live in the MV's internal location.
 		auto internal_schema = probe_meta.GetInternalSchema(vn);
 		auto internal_schema_name = internal_schema.empty() ? view_schema_name : internal_schema;
-		if (cross_system && IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
+		const bool snapshot_publication =
+		    cross_system && IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn);
+		if (tx_open) {
+			exec_con.Commit();
+			tx_open = false;
+		}
+		if (snapshot_publication) {
 			lease.Require(display_name);
 			auto publication_start = std::chrono::steady_clock::now();
 			auto publication = probe_con.Query("SELECT published_query FROM openivm_views WHERE " +
@@ -1369,7 +1394,8 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			auto prefix = SqlUtils::QualifiedPrefix(view_catalog_name, internal_schema_name);
 			// Expiry keeps the chosen snapshot until the view pinned to it has committed.
 			PublicationPinReservation pin_reservation;
-			// One transaction chooses the snapshot and publishes it, on the attachment that committed the data.
+			// One transaction chooses the snapshot and publishes it, on the attachment that committed the data: the
+			// name can denote another one again since the reads above.
 			exec_con.BeginTransaction();
 			tx_open = true;
 			publish_sql = BuildSnapshotPublicationSQL(

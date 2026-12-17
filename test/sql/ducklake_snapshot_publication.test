@@ -697,3 +697,62 @@ SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), CO
   UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
 ----
 0
+
+# The lake attached after the data commit is at the snapshot the refresh pinned and has no publication view. The
+# refresh neither reads its source check nor its publication mode from that lake: it stops, and the lake that
+# committed the data keeps its interruption marker.
+statement ok
+ATTACH '__TEST_DIR__/publication_swap_c.ducklake' AS swap_c_metadata;
+COPY FROM DATABASE __ducklake_metadata_swap TO swap_c_metadata;
+DETACH swap_c_metadata;
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_c.ducklake' AS swap_c (DATA_PATH '__TEST_DIR__/publication_swap_files');
+DROP VIEW swap_c.main.openivm_visible___openivm_mv_73776170_6d61696e_746f74616c73_;
+CREATE TABLE swap_c_snapshot AS SELECT max(snapshot_id) AS id FROM swap_c.snapshots();
+DETACH swap_c;
+
+statement ok
+INSERT INTO swap.src VALUES (203, 4, 1000);
+
+query I
+SELECT (SELECT id FROM swap_c_snapshot) = (SELECT max(snapshot_id) FROM swap.snapshots());
+----
+true
+
+statement ok
+SET openivm_test_concurrent_sql = 'DETACH swap; ATTACH ''ducklake:__TEST_DIR__/publication_swap_c.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_after_data';
+
+statement error
+PRAGMA refresh('swap.totals');
+----
+was detached or attached again
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+statement ok
+DETACH swap;
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_a.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
+
+query I
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'totals' AND view_catalog = 'swap';
+----
+true
+
+statement ok
+PRAGMA refresh('swap.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
