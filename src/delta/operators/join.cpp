@@ -1589,16 +1589,14 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
     DeltaOperatorInput input, ClientContext &context, Binder &binder, const vector<JoinLeafInfo> &leaves,
     bool has_left_join, const vector<ColumnBinding> &existing_multiplicity_bindings,
     vector<TransitioningKeyCTEDefinition> &transition_ctes, const vector<vector<DeltaJoinKeyProbe>> &key_probes,
-    DeltaSourceCache &source_cache, bool &has_negative_term) {
+    DeltaSourceCache &source_cache, const DeltaStatus &delta_status, const vector<JoinProbeSource> &leaf_refs,
+    bool &has_negative_term) {
 	size_t N = leaves.size();
 	vector<unique_ptr<LogicalOperator>> terms;
 
-	// Detect delta status for all leaves (single query per table: total + delete count).
-	// Used by both FK pruning and empty-delta skipping.
-	vector<JoinProbeSource> leaf_refs(N);
+	// delta_status and leaf_refs come from the caller's DetectDeltaStatus. Both FK pruning and empty-delta skipping
+	// use them.
 	auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
-	DeltaStatus delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
-	                                             leaf_refs, compile_facts);
 	uint64_t total_terms = (1ULL << N) - 1;
 	bool compile_only = compile_facts.compile_only;
 	// Compile-only output depends only on the view and the caller's facts (#242): constant leaves and declared
@@ -2034,6 +2032,15 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	bool regular_nterm_base = regular_nterm_allowed && compile_facts.compile_only;
 	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
 	DeltaSourceCache source_cache;
+	// Each leaf's pending-delta status is also detected once (single query per table without refresh delta activity:
+	// total + delete count). The native cutoff below and inclusion-exclusion share it; the DuckLake path does not
+	// use it.
+	DeltaStatus delta_status = {0, 0, 0, 0};
+	vector<JoinProbeSource> probe_sources(N);
+	if (!all_ducklake) {
+		delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
+		                                 probe_sources, compile_facts);
+	}
 	// A native refresh knows which deltas are pending. Inclusion-exclusion builds one term per non-empty subset of
 	// the changed leaves, telescoping one term per changed leaf: with three changed leaves that is 7 terms against 3,
 	// with six it is 63 against 6, and every term scans the other inputs. Below the cutoff inclusion-exclusion keeps
@@ -2044,9 +2051,6 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	if (regular_nterm_allowed && !compile_facts.compile_only && N >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED &&
 	    SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) &&
 	    std::none_of(leaves.begin(), leaves.end(), scans_ducklake)) {
-		vector<JoinProbeSource> probe_sources(N);
-		auto delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
-		                                      probe_sources, compile_facts);
 		auto changed_mask = ((1ULL << N) - 1) & ~delta_status.empty_mask;
 		if (std::bitset<64>(changed_mask).count() >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED) {
 			native_nterm = true;
@@ -2104,7 +2108,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	} else {
 		terms = BuildInclusionExclusionTerms(input, context, binder, leaves, has_left_join,
 		                                     join_facts.existing_multiplicity_bindings, transition_ctes, key_probes,
-		                                     source_cache, has_negative_term);
+		                                     source_cache, delta_status, probe_sources, has_negative_term);
 	}
 
 	// 4. UNION ALL
