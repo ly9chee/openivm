@@ -330,7 +330,8 @@ longer than reader transactions. Another process attached
 to the same catalog is not coordinated with: run expiry where the refreshes run.
 
 HAVING and ordered/limited publication keep the physical-table path. CREATE OR
-REPLACE keeps the mode of the view it replaces; it is not supported for a
+REPLACE keeps the mode of the view it replaces, and creates a new view in the
+mode `openivm_snapshot_publication` selects; it is not supported for a
 snapshot-published view with dependent views, or to give one a HAVING or
 ORDER BY/LIMIT publication (use DROP and CREATE). Snapshot-published views keep
 their refresh strategy instead of being reclassified. Snapshot advancement is

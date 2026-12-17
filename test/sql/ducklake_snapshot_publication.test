@@ -528,6 +528,33 @@ SELECT count(*) FROM ((SELECT * FROM dl.lone EXCEPT ALL SELECT k, MIN(v) FROM dl
 ----
 0
 
+# CREATE OR REPLACE of a name that holds no materialized view yet creates one in the mode of a new view.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.fresh AS SELECT k, MAX(v) AS m FROM dl.src GROUP BY k;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.fresh AS SELECT k, MIN(v) AS m FROM dl.src GROUP BY k;
+
+query TT
+SELECT 'view', list(view_name ORDER BY view_name) FROM duckdb_views() WHERE database_name='dl' AND starts_with(view_name, 'openivm_visible_')
+AND contains(view_name, '6672657368')
+UNION ALL
+SELECT 'table', list(table_name ORDER BY table_name) FROM duckdb_tables() WHERE database_name='dl' AND starts_with(table_name, 'openivm_visible_')
+AND contains(table_name, '6672657368')
+ORDER BY 1;
+----
+table	NULL
+view	[openivm_visible___openivm_mv_646c_6d61696e_6672657368_]
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.fresh EXCEPT ALL SELECT k, MIN(v) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, MIN(v) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.fresh));
+----
+0
+
+statement ok
+DROP MATERIALIZED VIEW dl.fresh;
+
 statement error
 CREATE OR REPLACE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src WHERE v > 0 GROUP BY k;
 ----

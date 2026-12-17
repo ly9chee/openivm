@@ -405,7 +405,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// placement of its existing tables, so dependants keep reading the same relations.
 	auto internal_schema_setting = SqlUtils::GetStringSetting(context, openivm::INTERNAL_SCHEMA_SETTING);
 	string internal_schema = internal_schema_setting;
-	if (parse_data_ref.is_replace && !metadata.GetViewQuery(view_name).empty()) {
+	// CREATE OR REPLACE of a name no materialized view holds yet creates one.
+	const bool replaces_view = parse_data_ref.is_replace && !metadata.GetViewQuery(view_name).empty();
+	if (replaces_view) {
 		internal_schema = metadata.GetInternalSchema(view_name);
 	}
 	if (StringUtil::CIEquals(internal_schema, view_target_schema)) {
@@ -2351,8 +2353,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// HAVING and ORDER BY/LIMIT publish a filtered or ranked relation, which needs its own table.
 		bool snapshot_publication =
 		    target_is_ducklake && !spark_schema_only && having_where.empty() && top_k_view_suffix.empty() &&
-		    (parse_data_ref.is_replace ? replaced_snapshot_publication
-		                               : SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", true));
+		    (replaces_view ? replaced_snapshot_publication
+		                   : SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", true));
 		if (replaced_snapshot_publication && !snapshot_publication) {
 			throw NotImplementedException("CREATE OR REPLACE cannot give a snapshot-published materialized view a "
 			                              "HAVING or ORDER BY/LIMIT publication. Drop and create it instead");
