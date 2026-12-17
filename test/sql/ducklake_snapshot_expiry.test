@@ -201,3 +201,62 @@ query II
 SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
 ----
 4950	7950
+
+# Only a call that binds to DuckLake's function is rewritten. A schema-qualified function of that name, or one
+# a schema of the search path holds, runs as written and expires nothing.
+statement ok
+INSERT INTO dl.other VALUES (7);
+
+statement ok
+INSERT INTO dl.other VALUES (8);
+
+statement ok
+CREATE SCHEMA audit;
+
+statement ok
+CREATE MACRO audit.ducklake_expire_snapshots(catalog, older_than := NULL) AS TABLE SELECT 'audited ' || catalog AS note;
+
+statement ok
+CREATE OR REPLACE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+query T
+CALL audit.ducklake_expire_snapshots('dl', older_than => now());
+----
+audited dl
+
+statement error
+CALL missing_schema.ducklake_expire_snapshots('dl', older_than => now());
+----
+is not in the catalog
+
+statement ok
+CREATE MACRO main.ducklake_expire_snapshots(catalog, older_than := NULL) AS TABLE SELECT 'shadowed ' || catalog AS note;
+
+query T
+CALL ducklake_expire_snapshots('dl', older_than => now());
+----
+shadowed dl
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) = n FROM snapshots_before;
+----
+true
+
+# DuckLake's function under its qualified name keeps that binding, and the pins.
+statement ok
+CALL system.main.ducklake_expire_snapshots('dl', older_than => now());
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) < n FROM snapshots_before;
+----
+true
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query II
+SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
+----
+4950	7950

@@ -134,6 +134,8 @@ bool PublicationPinReservation::TryReserve(DatabaseInstance &db, const string &c
 }
 
 static constexpr const char *EXPIRE_SNAPSHOTS_FUNCTION = "ducklake_expire_snapshots";
+// DuckLake's function by its full name: a schema of the search path can hold another of that name.
+static constexpr const char *EXPIRE_SNAPSHOTS_CALL = "system.main.ducklake_expire_snapshots";
 
 // DuckLake resolves its catalog argument as an identifier, so every spelling of it names the attached catalog
 // whose publications the expiry must keep.
@@ -206,10 +208,25 @@ static vector<int64_t> ExpiredSnapshotIds(Connection &con, const string &call) {
 	return ids;
 }
 
-static bool IsExpireSnapshotsCall(const ParsedExpression &expression) {
-	return expression.GetExpressionClass() == ExpressionClass::FUNCTION &&
-	       StringUtil::CIEquals(expression.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
-	                            EXPIRE_SNAPSHOTS_FUNCTION);
+// Whether a call binds to DuckLake's ducklake_expire_snapshots, resolved as the binder resolves it. A
+// schema-qualified name, or a macro in a schema of the search path, names another function.
+static bool IsExpireSnapshotsCall(ClientContext &context, const ParsedExpression &expression) {
+	if (expression.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &function = expression.Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), EXPIRE_SNAPSHOTS_FUNCTION)) {
+		return false;
+	}
+	try {
+		auto binder = Binder::CreateBinder(context);
+		EntryLookupInfo lookup(CatalogType::TABLE_FUNCTION_ENTRY, binder->BindTableName(function.GetQualifiedName()));
+		auto entry = binder->GetCatalogEntry(lookup, OnEntryNotFound::RETURN_NULL);
+		return entry && entry->type == CatalogType::TABLE_FUNCTION_ENTRY && entry->internal &&
+		       entry->ParentCatalog().IsSystemCatalog();
+	} catch (std::exception &) {
+		return false; // The binder reports a name that does not resolve.
+	}
 }
 
 void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLStatement &statement) {
@@ -217,7 +234,7 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 		return;
 	}
 	auto &call = statement.Cast<CallStatement>();
-	if (!call.function || !IsExpireSnapshotsCall(*call.function)) {
+	if (!call.function || !IsExpireSnapshotsCall(input.context, *call.function)) {
 		return;
 	}
 	auto &arguments = call.function->Cast<FunctionExpression>().GetArgumentsMutable();
@@ -253,7 +270,7 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	} catch (std::exception &) {
 		return;
 	}
-	auto call_prefix = string(EXPIRE_SNAPSHOTS_FUNCTION) + "(" + Value(catalog).ToSQLString();
+	auto call_prefix = string(EXPIRE_SNAPSHOTS_CALL) + "(" + Value(catalog).ToSQLString();
 	// DuckLake selects the snapshots itself; expire its selection minus the pinned ones. Read the pins after
 	// the selection: a publication that chooses its snapshot after this read does not choose one from the
 	// selection, and one that chose it before is read here, from its reservation or its committed view.
@@ -276,7 +293,10 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	parser.ParseQuery("CALL " + call_prefix + ", versions => " +
 	                  Value::LIST(LogicalType::BIGINT, std::move(retained_selection)).ToSQLString() + dry_run_argument +
 	                  ")");
+	// The replacement binds to the function the call named.
+	auto function_name = call.function->Cast<FunctionExpression>().GetQualifiedName();
 	call.function = std::move(parser.statements[0]->Cast<CallStatement>().function);
+	call.function->Cast<FunctionExpression>().SetQualifiedName(std::move(function_name));
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Expiry of %s retains %zu pinned publication snapshots\n", catalog.c_str(),
 	                    pinned.size());
 }
@@ -311,7 +331,7 @@ static void VerifyPlanRetainsPublications(ClientContext &context, LogicalOperato
 	Connection con(*context.db);
 	// The call as bound, as a dry run: a form the planner hook did not rewrite (a prepared or nested call)
 	// must not expire a pinned snapshot either.
-	string call = string(EXPIRE_SNAPSHOTS_FUNCTION) + "(" + Value(catalog).ToSQLString();
+	string call = string(EXPIRE_SNAPSHOTS_CALL) + "(" + Value(catalog).ToSQLString();
 	for (auto &parameter : get.named_parameters) {
 		auto name = parameter.first.GetIdentifierName();
 		if (!parameter.second.IsNull() && !StringUtil::CIEquals(name, "dry_run")) {
