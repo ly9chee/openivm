@@ -841,13 +841,13 @@ CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, 
     sql varchar CHECK (operation <> 'create'), primary key (view_name, operation, version, stmt_order));
 
 statement error
-CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total FROM dl.arch_lake GROUP BY grp;
+CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total, COUNT(*) AS cnt FROM dl.arch_lake WHERE val > 0 GROUP BY grp;
 ----
 committed, but OpenIVM could not archive its compiled SQL
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val) FROM dl.arch_lake GROUP BY grp)),
-       (SELECT count(*) FROM (SELECT grp, SUM(val) FROM dl.arch_lake GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake WHERE val > 0 GROUP BY grp)),
+       (SELECT count(*) FROM (SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake WHERE val > 0 GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
 ----
 0	0
 

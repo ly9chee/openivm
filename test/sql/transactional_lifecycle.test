@@ -1317,7 +1317,7 @@ WHERE database_name = 'lifecycle_dl'
 
 statement ok
 CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
-SELECT id, length(txt) AS v FROM lifecycle_dl.replace_src;
+SELECT id, CAST(length(txt) AS INTEGER) AS v FROM lifecycle_dl.replace_src;
 
 statement ok
 INSERT INTO lifecycle_dl.replace_src VALUES (2, 20, 'four');

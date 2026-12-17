@@ -376,22 +376,54 @@ true
 
 endloop
 
-# A dependent keeps binding the old publication layout when replacement normalizes its backing names.
-# Replacing a view that has dependents needs the physical publication.
+# A DuckLake replacement that changes the stored columns, here a window view that becomes a top-k one, is refused,
+# and the view and its dependent keep refreshing.
 statement ok
 CREATE TABLE dl.topk_replace_src(id INT, k INT, "json:q" INT);
 INSERT INTO dl.topk_replace_src VALUES (1,1,7), (2,2,8), (3,3,9);
 SET openivm_snapshot_publication = false;
-CREATE MATERIALIZED VIEW dl.topk_replace_mv AS
+CREATE MATERIALIZED VIEW dl.topk_refused_mv AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_replace_src;
 RESET openivm_snapshot_publication;
-CREATE MATERIALIZED VIEW dl.topk_replace_child AS SELECT id, "json:q" FROM dl.topk_replace_mv;
+CREATE MATERIALIZED VIEW dl.topk_refused_child AS SELECT id, "json:q" FROM dl.topk_refused_mv;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.topk_refused_mv AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+FROM (SELECT * FROM dl.topk_replace_src ORDER BY id LIMIT 2) q;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW topk_refused_mv: the new query changes the columns
+
+statement ok
+INSERT INTO dl.topk_replace_src VALUES (9,1,6);
+PRAGMA refresh('dl.topk_refused_mv');
+PRAGMA refresh('dl.topk_refused_child');
+
+query II
+SELECT (SELECT count(*) FROM ((FROM dl.topk_refused_mv EXCEPT ALL SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) FROM dl.topk_replace_src)
+          UNION ALL (SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) FROM dl.topk_replace_src EXCEPT ALL FROM dl.topk_refused_mv))),
+       (SELECT count(*) FROM ((FROM dl.topk_refused_child EXCEPT ALL SELECT id, "json:q" FROM dl.topk_replace_src)
+          UNION ALL (SELECT id, "json:q" FROM dl.topk_replace_src EXCEPT ALL FROM dl.topk_refused_child)));
+----
+0	0
+
+statement ok
+DELETE FROM dl.topk_replace_src WHERE id = 9;
+
+# A dependent keeps binding the old publication layout when replacement normalizes its backing names. A native view
+# over the lake can be replaced so.
+statement ok
+SET openivm_snapshot_publication = false;
+CREATE MATERIALIZED VIEW topk_replace_mv AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_replace_src;
+RESET openivm_snapshot_publication;
+CREATE MATERIALIZED VIEW topk_replace_child AS SELECT id, "json:q" FROM topk_replace_mv;
 
 statement ok
 CREATE VIEW topk_replace_expected AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
 FROM (SELECT * FROM dl.topk_replace_src ORDER BY id LIMIT 2) q;
-CREATE OR REPLACE MATERIALIZED VIEW dl.topk_replace_mv AS SELECT * FROM topk_replace_expected;
+CREATE OR REPLACE MATERIALIZED VIEW topk_replace_mv AS SELECT * FROM topk_replace_expected;
 
 query II
 SELECT count(*) FILTER (WHERE view_sql_name = 'topk_replace_mv' AND type = 5),
@@ -401,7 +433,7 @@ FROM openivm_views;
 1	1
 
 statement error
-CREATE OR REPLACE MATERIALIZED VIEW dl.topk_replace_mv AS
+CREATE OR REPLACE MATERIALIZED VIEW topk_replace_mv AS
 SELECT id, k, "json:q" AS json_q, rn FROM topk_replace_expected;
 ----
 Cannot change the visible schema
@@ -412,17 +444,17 @@ UPDATE dl.topk_replace_src SET "json:q" = 12 WHERE id IN (2,5);
 DELETE FROM dl.topk_replace_src WHERE id IN (1,5);
 
 statement ok
-PRAGMA refresh('dl.topk_replace_mv');
+PRAGMA refresh('topk_replace_mv');
 
 query II
-SELECT (SELECT count(*) FROM (FROM dl.topk_replace_mv EXCEPT ALL FROM topk_replace_expected)),
-       (SELECT count(*) FROM (FROM topk_replace_expected EXCEPT ALL FROM dl.topk_replace_mv));
+SELECT (SELECT count(*) FROM (FROM topk_replace_mv EXCEPT ALL FROM topk_replace_expected)),
+       (SELECT count(*) FROM (FROM topk_replace_expected EXCEPT ALL FROM topk_replace_mv));
 ----
 0	0
 
 query II
-SELECT (SELECT count(*) FROM (FROM dl.topk_replace_child EXCEPT ALL SELECT id,"json:q" FROM topk_replace_expected)),
-       (SELECT count(*) FROM (SELECT id,"json:q" FROM topk_replace_expected EXCEPT ALL FROM dl.topk_replace_child));
+SELECT (SELECT count(*) FROM (FROM topk_replace_child EXCEPT ALL SELECT id,"json:q" FROM topk_replace_expected)),
+       (SELECT count(*) FROM (SELECT id,"json:q" FROM topk_replace_expected EXCEPT ALL FROM topk_replace_child));
 ----
 0	0
 
@@ -464,20 +496,24 @@ SELECT (SELECT count(*) FROM (FROM topk_time.pin_mv EXCEPT ALL FROM topk_pin_exp
 0	0
 
 # A reverse replacement keeps the public spelling and maps signed rows to
-# the physical publication names already bound by downstream views, which
-# needs the physical publication.
+# the names already bound by downstream views. A DuckLake view cannot be replaced so (it changes the stored
+# columns), so the replacement is of a native view; dl.topk_reverse_lake has the replacement's definition and a
+# dependent from the start.
 statement ok
 CREATE TABLE dl.topk_reverse_src(id INT, k INT, "json:q" INT);
 INSERT INTO dl.topk_reverse_src VALUES (1,1,7), (2,1,8), (3,2,9), (4,NULL,10);
 SET openivm_snapshot_publication = false;
-CREATE MATERIALIZED VIEW dl.topk_reverse_mv AS
+CREATE MATERIALIZED VIEW topk_reverse_mv AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
 FROM (SELECT * FROM dl.topk_reverse_src ORDER BY id LIMIT 2) q;
+CREATE MATERIALIZED VIEW dl.topk_reverse_lake AS
+SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_reverse_src;
 RESET openivm_snapshot_publication;
-CREATE MATERIALIZED VIEW dl.topk_reverse_child AS SELECT id, "json:q" FROM dl.topk_reverse_mv;
+CREATE MATERIALIZED VIEW topk_reverse_child AS SELECT id, "json:q" FROM topk_reverse_mv;
+CREATE MATERIALIZED VIEW dl.topk_reverse_lake_child AS SELECT id, "json:q" FROM dl.topk_reverse_lake;
 CREATE VIEW topk_reverse_expected AS
 SELECT id, k, "json:q", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.topk_reverse_src;
-CREATE OR REPLACE MATERIALIZED VIEW dl.topk_reverse_mv AS SELECT * FROM topk_reverse_expected;
+CREATE OR REPLACE MATERIALIZED VIEW topk_reverse_mv AS SELECT * FROM topk_reverse_expected;
 
 query II
 SELECT count(*) FILTER (WHERE view_sql_name = 'topk_reverse_mv' AND type = 5),
@@ -487,7 +523,7 @@ FROM openivm_views;
 1	1
 
 query I
-SELECT "json:q" FROM dl.topk_reverse_mv WHERE id = 1;
+SELECT "json:q" FROM topk_reverse_mv WHERE id = 1;
 ----
 7
 
@@ -496,24 +532,23 @@ SET openivm_archive_compiled_sql = true;
 INSERT INTO dl.topk_reverse_src VALUES (5,1,15), (6,NULL,16), (7,2,17);
 UPDATE dl.topk_reverse_src SET "json:q" = "json:q" + 1 WHERE id IN (2,6,7);
 DELETE FROM dl.topk_reverse_src WHERE id IN (1,7);
-PRAGMA refresh('dl.topk_reverse_mv');
+PRAGMA refresh('topk_reverse_mv');
+PRAGMA refresh('dl.topk_reverse_lake');
 
 query II
-SELECT (SELECT count(*) FROM (FROM dl.topk_reverse_mv EXCEPT ALL FROM topk_reverse_expected)),
-       (SELECT count(*) FROM (FROM topk_reverse_expected EXCEPT ALL FROM dl.topk_reverse_mv));
+SELECT (SELECT count(*) FROM (FROM topk_reverse_mv EXCEPT ALL FROM topk_reverse_expected)),
+       (SELECT count(*) FROM (FROM topk_reverse_expected EXCEPT ALL FROM topk_reverse_mv));
 ----
 0	0
 
 query II
-SELECT (SELECT count(*) FROM (FROM dl.topk_reverse_child EXCEPT ALL SELECT id,"json:q" FROM topk_reverse_expected)),
-       (SELECT count(*) FROM (SELECT id,"json:q" FROM topk_reverse_expected EXCEPT ALL FROM dl.topk_reverse_child));
+SELECT (SELECT count(*) FROM (FROM topk_reverse_child EXCEPT ALL SELECT id,"json:q" FROM topk_reverse_expected)),
+       (SELECT count(*) FROM (SELECT id,"json:q" FROM topk_reverse_expected EXCEPT ALL FROM topk_reverse_child));
 ----
 0	0
 
-query I
-SELECT bool_or(contains(sql, 'openivm_window_signed') AND contains(sql, 'openivm_window_changed_'))
-FROM openivm_compiled_statements
-WHERE operation = 'refresh'
-  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_reverse_mv');
+query II
+SELECT (SELECT count(*) FROM (FROM dl.topk_reverse_lake EXCEPT ALL FROM topk_reverse_expected)),
+       (SELECT count(*) FROM (FROM topk_reverse_expected EXCEPT ALL FROM dl.topk_reverse_lake));
 ----
-true
+0	0

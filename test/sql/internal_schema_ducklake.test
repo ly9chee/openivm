@@ -318,7 +318,7 @@ statement ok
 SET openivm_skip_empty_deltas = true;
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(*) AS n FROM dl.s1.items GROUP BY grp;
+CREATE OR REPLACE MATERIALIZED VIEW dl.s1.counted AS SELECT grp, COUNT(amount) AS n FROM dl.s1.items GROUP BY grp;
 
 query I
 SELECT count(*) FROM duckdb_tables() t JOIN internal_schema_host."Control Space".openivm_views v ON t.table_name = 'openivm_aux_' || v.view_name WHERE v.view_sql_name = 'counted';
@@ -392,7 +392,7 @@ statement ok
 PRAGMA refresh('dl.s1.counted');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.s1.counted EXCEPT ALL SELECT grp, COUNT(*) FROM dl.s1.items GROUP BY grp) UNION ALL (SELECT grp, COUNT(*) FROM dl.s1.items GROUP BY grp EXCEPT ALL SELECT * FROM dl.s1.counted));
+SELECT count(*) FROM ((SELECT * FROM dl.s1.counted EXCEPT ALL SELECT grp, COUNT(amount) FROM dl.s1.items GROUP BY grp) UNION ALL (SELECT grp, COUNT(amount) FROM dl.s1.items GROUP BY grp EXCEPT ALL SELECT * FROM dl.s1.counted));
 ----
 0
 

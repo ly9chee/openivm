@@ -789,7 +789,7 @@ SET openivm_test_concurrent_sql_error = 'Cannot rename ''swap'': OpenIVM is usin
 SET openivm_test_fail_point = 'concurrent_commit_before_create';
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW swap.sales AS SELECT k, COUNT(*) AS c, MAX(v) AS m FROM swap.src GROUP BY k;
+CREATE OR REPLACE MATERIALIZED VIEW swap.sales AS SELECT k, COUNT(*) AS c FROM swap.src WHERE v IS NOT NULL GROUP BY k;
 
 statement ok
 RESET openivm_test_fail_point;
@@ -804,8 +804,8 @@ statement ok
 PRAGMA refresh('swap.sales');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM swap.sales EXCEPT ALL SELECT k, COUNT(*), MAX(v) FROM swap.src GROUP BY k)
-  UNION ALL (SELECT k, COUNT(*), MAX(v) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.sales));
+SELECT count(*) FROM ((SELECT * FROM swap.sales EXCEPT ALL SELECT k, COUNT(*) FROM swap.src WHERE v IS NOT NULL GROUP BY k)
+  UNION ALL (SELECT k, COUNT(*) FROM swap.src WHERE v IS NOT NULL GROUP BY k EXCEPT ALL SELECT * FROM swap.sales));
 ----
 0
 

@@ -1430,10 +1430,12 @@ SET SESSION default_collation = 'nocase';
 statement ok
 CREATE MATERIALIZED VIEW dl.binary_output_child AS SELECT * FROM dl.binary_output_projection WHERE id > 0;
 
-# Snapshot-published views cannot be replaced, so replace a view published as a table.
+# Snapshot-published views cannot be replaced, so replace a view published as a table. A DuckLake replacement keeps
+# the stored columns.
 statement ok
 SET openivm_snapshot_publication = false;
-CREATE MATERIALIZED VIEW dl.binary_output_replaced AS SELECT id, n FROM dl.binary_output_source;
+CREATE MATERIALIZED VIEW dl.binary_output_replaced AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source WHERE id <> 0 GROUP BY k COLLATE "binary";
 CREATE OR REPLACE MATERIALIZED VIEW dl.binary_output_replaced AS
 SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
 SET openivm_snapshot_publication = true;

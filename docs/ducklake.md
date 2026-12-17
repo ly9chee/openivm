@@ -345,6 +345,15 @@ ORDER BY/LIMIT publication (use DROP and CREATE). A replacement swaps the
 view's tables and publication before it commits the new metadata in one
 transaction. If it stops in between, the view keeps its previous definition and is
 marked, and the next refresh recomputes it; run the CREATE OR REPLACE again.
+Because that recomputation writes the previous definition into the swapped data
+table, CREATE OR REPLACE of any DuckLake materialized view (snapshot-published or
+not) must keep the columns OpenIVM stores for it: the same names, order and
+types, OpenIVM's hidden columns included. A replacement that adds, removes,
+renames or retypes a column fails with `Cannot CREATE OR REPLACE MATERIALIZED
+VIEW <name>: the new query changes the columns OpenIVM stores for the view` before
+anything is swapped, and the existing view is unchanged. Run `DROP MATERIALIZED
+VIEW` and `CREATE` instead. A query with other aggregates can change the hidden
+columns even when the visible ones stay the same.
 Snapshot-published views keep their refresh strategy instead of being
 reclassified. Snapshot advancement is
 performed by the native refresh executor; exported refresh SQL alone does not

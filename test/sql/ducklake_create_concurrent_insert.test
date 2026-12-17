@@ -72,7 +72,7 @@ SET openivm_test_concurrent_sql = 'INSERT INTO dl.src VALUES (1002, 3, 1002)';
 SET openivm_test_fail_point = 'concurrent_commit_before_create_watermarks';
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c, MAX(v) AS m FROM dl.src GROUP BY k;
+CREATE OR REPLACE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src WHERE v >= 0 GROUP BY k;
 
 statement ok
 RESET openivm_test_fail_point;
@@ -86,8 +86,8 @@ statement ok
 PRAGMA refresh('dl.totals');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*), MAX(v) FROM dl.src GROUP BY k)
-  UNION ALL (SELECT k, SUM(v), COUNT(*), MAX(v) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
 ----
 0
 
@@ -251,6 +251,103 @@ SELECT count(*) FROM ((SELECT * FROM dl.ab EXCEPT ALL SELECT count(*) FROM dl.a)
   UNION ALL (SELECT count(*) FROM dl.a EXCEPT ALL SELECT * FROM dl.ab));
 ----
 0
+
+# That recovery recomputes the replaced definition into the replacement's data table, so a replacement that changes
+# the table's columns is refused before anything is swapped: one that adds a column, and one that narrows a DOUBLE to
+# an INTEGER (recovery would have stored 1.25 as 1).
+statement ok
+CREATE TABLE dl.d(x DOUBLE);
+INSERT INTO dl.d VALUES (1.25);
+CREATE MATERIALIZED VIEW dl.dv AS SELECT x FROM dl.d;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.dv AS SELECT x, x * 2 AS y FROM dl.d;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW dv: the new query changes the columns OpenIVM stores for the view (names, order or types). A DuckLake materialized view can only be replaced by a query with the same columns. Run DROP MATERIALIZED VIEW dv and CREATE it again.
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.dv AS SELECT x::INTEGER + 100 AS x FROM dl.d;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW dv: the new query changes the columns
+
+# The view keeps its definition, rows and tables, is not marked, and still refreshes.
+query RI
+SELECT (SELECT x FROM dl.dv), (SELECT refresh_in_progress::INTEGER FROM openivm_views WHERE view_sql_name = 'dv');
+----
+1.25	0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'dl' AND starts_with(table_name, 'openivm_stage_');
+----
+0
+
+statement ok
+INSERT INTO dl.d VALUES (2.5);
+
+statement ok
+PRAGMA refresh('dl.dv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.dv EXCEPT ALL SELECT x FROM dl.d)
+  UNION ALL (SELECT x FROM dl.d EXCEPT ALL SELECT * FROM dl.dv));
+----
+0
+
+query R
+SELECT x FROM dl.dv ORDER BY x;
+----
+1.25
+2.5
+
+# A replacement with the same columns is allowed. Interrupted before its metadata commits, the next refresh
+# recomputes the replaced definition, and keeps its DOUBLE values.
+statement ok
+SET openivm_test_fail_point = 'create_interrupted_before_metadata_commit';
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.dv AS SELECT x * 2 AS x FROM dl.d;
+----
+create_interrupted_before_metadata_commit
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+PRAGMA refresh('dl.dv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.dv EXCEPT ALL SELECT x FROM dl.d)
+  UNION ALL (SELECT x FROM dl.d EXCEPT ALL SELECT * FROM dl.dv));
+----
+0
+
+query RI
+SELECT x, (SELECT refresh_in_progress::INTEGER FROM openivm_views WHERE view_sql_name = 'dv') FROM dl.dv ORDER BY x;
+----
+1.25	0
+2.5	0
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.dv AS SELECT x * 2 AS x FROM dl.d;
+
+statement ok
+INSERT INTO dl.d VALUES (0.75);
+
+statement ok
+PRAGMA refresh('dl.dv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.dv EXCEPT ALL SELECT x * 2 FROM dl.d)
+  UNION ALL (SELECT x * 2 FROM dl.d EXCEPT ALL SELECT * FROM dl.dv));
+----
+0
+
+query R
+SELECT x FROM dl.dv ORDER BY x;
+----
+1.5
+2.5
+5.0
 
 # A native view whose metadata is placed in another database also takes the staged program; it loads its DuckLake
 # source in one transaction too.

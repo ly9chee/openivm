@@ -1805,8 +1805,12 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k
 ----
 0	0
 
-statement ok
+# A DuckLake replacement keeps the stored columns: HAVING COUNT(*) changes the hidden ones, so it is refused and the
+# view keeps its definition.
+statement error
 CREATE OR REPLACE MATERIALIZED VIEW dl.publish_parent AS SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW publish_parent: the new query changes the columns
 
 statement ok
 SET openivm_cascade_refresh='upstream';
@@ -1815,14 +1819,14 @@ statement ok
 PRAGMA refresh_pipeline('publish_child');
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0 EXCEPT ALL SELECT * FROM dl.publish_parent));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20)),
+       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20 EXCEPT ALL SELECT * FROM dl.publish_parent));
 ----
 0	0
 
 query II
-SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0)),
-       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING COUNT(*)>0 EXCEPT ALL SELECT * FROM dl.publish_child));
+SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_child EXCEPT ALL SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20)),
+       (SELECT COUNT(*) FROM (SELECT k,SUM(v) v FROM dl.publish_source GROUP BY k HAVING SUM(v)>20 EXCEPT ALL SELECT * FROM dl.publish_child));
 ----
 0	0
 
@@ -1935,12 +1939,26 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM dl.publish_parent EXCEPT ALL SELECT 
 ----
 0	0
 
-# Without consumers, replacement may change the published schema.
+# Even without consumers, a DuckLake replacement cannot change the stored columns; DROP and CREATE can.
 statement ok
 CREATE MATERIALIZED VIEW dl.publish_leaf AS SELECT k FROM dl.publish_source;
 
-statement ok
+statement error
 CREATE OR REPLACE MATERIALIZED VIEW dl.publish_leaf AS SELECT k,v FROM dl.publish_source;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW publish_leaf: the new query changes the columns
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.publish_leaf EXCEPT ALL SELECT k FROM dl.publish_source)
+  UNION ALL (SELECT k FROM dl.publish_source EXCEPT ALL SELECT * FROM dl.publish_leaf));
+----
+0
+
+statement ok
+DROP MATERIALIZED VIEW dl.publish_leaf;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.publish_leaf AS SELECT k,v FROM dl.publish_source;
 
 statement ok
 INSERT INTO dl.publish_source VALUES(NULL,NULL),(4,12),(4,12);
@@ -2097,23 +2115,23 @@ SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELE
 0
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW dl.ordinal_p AS SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2;
+CREATE OR REPLACE MATERIALIZED VIEW dl.ordinal_p AS SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2;
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
 ----
 0
 
 query T
 SELECT list(k) FROM dl.ordinal_p;
 ----
-[2, 3]
+[3, 1]
 
 statement ok
 PRAGMA refresh('ordinal_c');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
 ----
 0
 
@@ -2121,14 +2139,14 @@ statement ok
 PRAGMA refresh('ordinal_lag');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
 ----
 0
 
 query T
 SELECT list(k) FROM dl.ordinal_lag;
 ----
-[2, 3]
+[3, 1]
 
 statement ok
 DELETE FROM dl.ordinal_t;
@@ -2140,17 +2158,17 @@ statement ok
 PRAGMA refresh_pipeline('ordinal_c','ordinal_lag');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
 ----
 0
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
 ----
 0
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
 ----
 0
 
@@ -2161,17 +2179,17 @@ statement ok
 PRAGMA refresh_pipeline('ordinal_c','ordinal_lag');
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_p EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_p));
 ----
 0
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_lag EXCEPT ALL SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected) UNION ALL (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) expected EXCEPT ALL SELECT * FROM dl.ordinal_lag));
 ----
 0
 
 query I
-SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY MIN(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
+SELECT count(*) FROM ((SELECT * FROM dl.ordinal_c EXCEPT ALL SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) q LIMIT 1) expected) UNION ALL (SELECT * FROM (SELECT * FROM (SELECT k FROM dl.ordinal_t GROUP BY k ORDER BY SUM(v) ASC,k LIMIT 2) q LIMIT 1) expected EXCEPT ALL SELECT * FROM dl.ordinal_c));
 ----
 0
 
@@ -2541,7 +2559,7 @@ SELECT k,SUM(v) total FROM dl.observation.schema_sales GROUP BY k;
 
 statement ok
 CREATE OR REPLACE MATERIALIZED VIEW dl.other_observation.schema_summary AS
-SELECT k,SUM(v)+100 total FROM dl.observation.schema_sales GROUP BY k;
+SELECT k,SUM(v+100) total FROM dl.observation.schema_sales GROUP BY k;
 
 query ITT
 SELECT count(*),min(view_catalog),min(view_schema) FROM openivm_views WHERE view_name='__openivm_mv_646c_6f62736572766174696f6e_736368656d615f73756d6d617279_';
@@ -2571,7 +2589,7 @@ statement ok
 PRAGMA refresh('dl.other_observation.schema_summary');
 
 query I
-WITH expected AS (SELECT k,SUM(v)+100 total FROM dl.observation.schema_sales GROUP BY k)
+WITH expected AS (SELECT k,SUM(v+100) total FROM dl.observation.schema_sales GROUP BY k)
 SELECT count(*) FROM ((SELECT * FROM dl.other_observation.schema_summary EXCEPT ALL SELECT * FROM expected)
 UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM dl.other_observation.schema_summary));
 ----

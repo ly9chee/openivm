@@ -2282,6 +2282,26 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			emit_initial_ctas("create table " + initial_load_target + " as " + initial_query);
 		}
 	}
+	if (staged_cross_catalog_replace && !parse_data_ref.reclassify) {
+		// Recovery from the mark set below recomputes the replaced definition into the existing data table, by
+		// position. A replacement that changed the table's columns would convert the old rows to the new types (DOUBLE
+		// 1.25 into INTEGER 1), so it is refused before the swap. The staged table has the layout the swap would give.
+		auto columns = [&](const string &table) {
+			return "(SELECT list((column_name, data_type) ORDER BY column_index) FROM system.main.duckdb_columns() "
+			       "WHERE lower(database_name) = lower(" +
+			       Value(internal_target_catalog).ToSQLString() + ") AND lower(schema_name) = lower(" +
+			       Value(internal_target_schema).ToSQLString() + ") AND table_name = " + Value(table).ToSQLString() +
+			       ")";
+		};
+		auto quoted_view = SqlUtils::QuoteIdentifier(sql_view_name);
+		auto message = "Cannot CREATE OR REPLACE MATERIALIZED VIEW " + quoted_view +
+		               ": the new query changes the columns OpenIVM stores for the view (names, order or types). A "
+		               "DuckLake materialized view can only be replaced by a query with the same columns. Run DROP "
+		               "MATERIALIZED VIEW " +
+		               quoted_view + " and CREATE it again.";
+		ddl.push_back("SELECT CASE WHEN " + columns(staged_data_table) + " IS DISTINCT FROM " + columns(data_table) +
+		              " THEN system.main.error(" + Value(message).ToSQLString() + ") END");
+	}
 	// The snapshot of each DuckLake source catalog the load read, kept in a variable of the program's connection
 	// until the watermarks are written.
 	map<string, string> load_snapshot_variables;

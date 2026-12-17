@@ -91,6 +91,14 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
   catalog is refused with
   `Cannot DETACH '<name>': OpenIVM is using it to refresh materialized view '<view>'`.
   Retry it after the refresh. See [DETACH while a refresh runs](ducklake.md#detach-while-a-refresh-runs).
+- **CREATE OR REPLACE keeps the stored columns.** `CREATE OR REPLACE MATERIALIZED VIEW` of a
+  DuckLake view fails with `Cannot CREATE OR REPLACE MATERIALIZED VIEW <name>: the new query
+  changes the columns OpenIVM stores for the view` when the new query would change the names,
+  order or types of the view's data table, OpenIVM's hidden columns included, and leaves the
+  view unchanged. Recovery from an interrupted replacement recomputes the previous definition
+  into the swapped table, which must therefore keep its layout. Use `DROP MATERIALIZED VIEW`
+  and `CREATE`. The other limits on replacing a snapshot-published view are in
+  [Snapshot publication](ducklake.md#snapshot-publication).
 
 ## Supported aggregates and their maintenance strategy
 
