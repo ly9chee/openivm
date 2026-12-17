@@ -170,7 +170,11 @@ optional_idx AttachmentUse::TransactionAttachment(ClientContext &context, const 
 		return optional_idx();
 	}
 	auto database = MetaTransaction::Get(context).GetReferencedDatabase(Identifier(catalog));
-	return database ? optional_idx(database->oid) : optional_idx();
+	// The connection's temporary database and the system catalog are not attached by name: nothing to compare.
+	if (!database || database->IsTemporary() || database->IsSystem()) {
+		return optional_idx();
+	}
+	return database->oid;
 }
 
 optional_idx AttachmentUse::Attachment(const string &catalog) const {

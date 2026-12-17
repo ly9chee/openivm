@@ -291,7 +291,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	                                                string(parse_data_ref.is_replace ? "replace" : "create") +
 	                                                    " materialized view '" + parse_data_ref.target_name + "'",
 	                                                planning_attachment_use);
-	attachment_use.Add(target.catalog_name);
+	attachment_use.Add(target.catalog_name, AttachmentUse::TransactionAttachment(context, target.catalog_name));
 	// Apply a newly configured metadata schema before reading metadata: move existing
 	// metadata there, or create it for a catalog's first materialized view.
 	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, true);
@@ -303,7 +303,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	MetadataLocator::RejectExplicitTransaction(context, metadata_location, target.catalog_name,
 	                                           "CREATE MATERIALIZED VIEW");
 	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
-	attachment_use.Add(metadata_location.catalog);
+	attachment_use.Add(metadata_location.catalog,
+	                   AttachmentUse::TransactionAttachment(context, metadata_location.catalog));
 
 	bool remote_metadata = metadata_location.explicit_placement && !metadata_location.IsNative();
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
@@ -465,7 +466,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	                            : vector<RefreshMetadata::DeltaSource>();
 	// The program drops the delta tables of sources the replacement no longer reads, by name.
 	for (auto &source : replaced_sources) {
-		attachment_use.Add(source.catalog_name);
+		attachment_use.Add(source.catalog_name, AttachmentUse::TransactionAttachment(context, source.catalog_name));
 	}
 	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
 	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
@@ -855,10 +856,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone);
 	for (const auto &entry : facts.source_table_info) {
-		attachment_use.Add(entry.second.catalog_name);
+		attachment_use.Add(entry.second.catalog_name,
+		                   AttachmentUse::TransactionAttachment(context, entry.second.catalog_name));
 	}
 	for (const auto &entry : facts.ducklake_table_info) {
-		attachment_use.Add(entry.second.catalog_name);
+		attachment_use.Add(entry.second.catalog_name,
+		                   AttachmentUse::TransactionAttachment(context, entry.second.catalog_name));
 	}
 	if (has_query_dependent_binding) {
 		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
@@ -2294,7 +2297,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// position. A replacement that changed the table's columns would convert the old rows to the new types (DOUBLE
 		// 1.25 into INTEGER 1), so it is refused before the swap. The staged table has the layout the swap would give.
 		auto columns = [&](const string &table) {
-			return "(SELECT system.main.list((column_name, data_type) ORDER BY column_index) FROM "
+			return "(SELECT system.main.list(system.main.\"row\"(column_name, data_type) ORDER BY column_index) FROM "
 			       "system.main.duckdb_columns() WHERE system.main.lower(database_name) = system.main.lower(" +
 			       Value(internal_target_catalog).ToSQLString() +
 			       ") AND system.main.lower(schema_name) = system.main.lower(" +

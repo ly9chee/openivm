@@ -184,3 +184,34 @@ SELECT count(*) FROM ((SELECT * FROM slow.main.n EXCEPT ALL SELECT k, SUM(v) FRO
   UNION ALL (SELECT k, SUM(v) FROM ext3.src GROUP BY k EXCEPT ALL SELECT * FROM slow.main.n));
 ----
 0
+
+# A CREATE OR REPLACE in a transaction that already read a source's database refuses to run once another database
+# holds the name: it would drop the source's change table there.
+statement ok
+DETACH ext;
+ATTACH '{TEST_DIR}/deferred_cleanup_ext.db' AS ext;
+
+statement ok
+BEGIN;
+
+statement ok
+SELECT count(*) FROM ext.src;
+
+statement ok con2
+DETACH ext;
+
+statement ok con2
+ATTACH '{TEST_DIR}/deferred_cleanup_other.db' AS ext;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW m2 AS SELECT k, SUM(v) AS s FROM local_src GROUP BY k;
+----
+was detached or attached again meanwhile
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM ext.main.openivm_delta_src;
+----
+1
