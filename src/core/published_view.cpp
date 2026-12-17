@@ -295,8 +295,8 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	// Waiting on the mutation gate instead could deadlock a CHECKPOINT run inside a transaction that refreshed.
 	Connection con(*input.context.db);
 	// DuckLake converts the evaluated arguments to its parameter types in the dry run. A cutoff without a
-	// zone must be a time in the caller's zone there, as it is when DuckLake binds the call itself.
-	SqlUtils::CopySessionSetting(input.context, *con.context, "TimeZone");
+	// zone must be a time in the caller's zone and calendar there, as it is when DuckLake binds the call itself.
+	SqlUtils::CopyTimeZone(input.context, *con.context);
 	auto selection = ExpiredSnapshotIds(con, call_prefix + named_arguments + ", dry_run => true)");
 	auto pinned = RetainedPublicationSnapshots(con, catalog, selection);
 	vector<Value> retained_selection;

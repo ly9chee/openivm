@@ -457,3 +457,192 @@ Asia/Tokyo
 
 statement ok
 SET TimeZone = 'UTC';
+
+# CREATE captures the TimeZone once: planning, the recorded metadata and the population all use it, even when another
+# connection commits SET GLOBAL TimeZone between planning and running the CREATE program. The session follows the
+# database default, and the view in another catalog runs its program on a helper connection.
+statement ok
+SET GLOBAL TimeZone = 'UTC';
+
+statement ok
+RESET TimeZone;
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TABLE cz (id INT, ts TIMESTAMP);
+
+# The definitions with each zone spelled as an offset, so they do not read the session's settings.
+statement ok
+CREATE VIEW cz_utc AS SELECT id, to_timestamp(epoch(ts)) AS ts_tz FROM cz;
+
+statement ok
+CREATE VIEW cz_tokyo AS SELECT id, to_timestamp(epoch(ts) - 9 * 3600) AS ts_tz FROM cz;
+
+statement ok
+INSERT INTO cz VALUES (1, '2024-01-01 00:00:00');
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL TimeZone = ''Asia/Tokyo''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW mv_create_zone AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM cz;
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL TimeZone = ''UTC''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW other.mv_create_zone_other AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM memory.cz;
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+query TIT
+SELECT view_sql_name, type, creation_timezone FROM openivm_views WHERE view_sql_name = 'mv_create_zone'
+UNION ALL
+SELECT view_sql_name, type, creation_timezone FROM other.openivm_views WHERE view_sql_name = 'mv_create_zone_other';
+----
+mv_create_zone	2	UTC
+mv_create_zone_other	2	Asia/Tokyo
+
+# Midnight UTC is 1704067200; midnight in Tokyo is nine hours earlier.
+query TII
+SELECT 'native', id, epoch(ts_tz)::BIGINT FROM mv_create_zone
+UNION ALL SELECT 'other', id, epoch(ts_tz)::BIGINT FROM other.mv_create_zone_other ORDER BY ALL;
+----
+native	1	1704067200
+other	1	1704034800
+
+# Later deltas use the recorded zone too, so they retract the populated rows.
+statement ok
+DELETE FROM cz;
+
+statement ok
+INSERT INTO cz VALUES (2, '2024-01-01 00:00:00');
+
+statement ok
+PRAGMA refresh('mv_create_zone');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_create_zone EXCEPT ALL SELECT * FROM cz_utc)),
+       (SELECT count(*) FROM (SELECT * FROM cz_utc EXCEPT ALL SELECT * FROM mv_create_zone));
+----
+0	0
+
+statement ok
+PRAGMA refresh('other.mv_create_zone_other');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM other.mv_create_zone_other EXCEPT ALL SELECT * FROM cz_tokyo)),
+       (SELECT count(*) FROM (SELECT * FROM cz_tokyo EXCEPT ALL SELECT * FROM other.mv_create_zone_other));
+----
+0	0
+
+query TII
+SELECT 'native', id, epoch(ts_tz)::BIGINT FROM mv_create_zone
+UNION ALL SELECT 'other', id, epoch(ts_tz)::BIGINT FROM other.mv_create_zone_other ORDER BY ALL;
+----
+native	2	1704067200
+other	2	1704034800
+
+statement ok
+SET TimeZone = 'UTC';
+
+# ICU reads a local time in the Calendar as well as the TimeZone. A view created under the Gregorian calendar is
+# maintained under it, whatever calendar refreshes it.
+statement ok
+CREATE TABLE cal (id INT, ts TIMESTAMP);
+
+statement ok
+CREATE VIEW cal_utc AS SELECT id, to_timestamp(epoch(ts)) AS ts_tz FROM cal;
+
+statement ok
+INSERT INTO cal VALUES (1, '2024-01-01 00:00:00');
+
+statement ok
+CREATE MATERIALIZED VIEW mv_cal_gregorian AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM cal;
+
+# Under another calendar the view records no TimeZone, so these casts keep it on full refresh.
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+CREATE MATERIALIZED VIEW mv_cal_buddhist AS SELECT id, ts::TIMESTAMPTZ AS ts_tz FROM cal;
+
+query TIT
+SELECT view_sql_name, type, creation_timezone FROM openivm_views WHERE view_sql_name LIKE 'mv_cal_%' ORDER BY 1;
+----
+mv_cal_buddhist	3	NULL
+mv_cal_gregorian	2	UTC
+
+statement ok
+INSERT INTO cal VALUES (2, '2024-01-01 00:00:00');
+
+statement ok
+PRAGMA refresh('mv_cal_gregorian');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cal_gregorian EXCEPT ALL SELECT * FROM cal_utc)),
+       (SELECT count(*) FROM (SELECT * FROM cal_utc EXCEPT ALL SELECT * FROM mv_cal_gregorian));
+----
+0	0
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cal VALUES (3, '2024-01-01 00:00:00');
+
+statement ok
+PRAGMA refresh('mv_cal_gregorian');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cal_gregorian EXCEPT ALL SELECT * FROM cal_utc)),
+       (SELECT count(*) FROM (SELECT * FROM cal_utc EXCEPT ALL SELECT * FROM mv_cal_gregorian));
+----
+0	0
+
+query T
+SELECT current_setting('Calendar');
+----
+buddhist
+
+statement ok
+COMMIT;
+
+statement ok
+SET Calendar = 'gregorian';
+
+statement ok
+PRAGMA refresh('mv_cal_buddhist');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cal_buddhist EXCEPT ALL SELECT * FROM cal_utc)),
+       (SELECT count(*) FROM (SELECT * FROM cal_utc EXCEPT ALL SELECT * FROM mv_cal_buddhist));
+----
+0	0
+
+# Every row is midnight UTC of Gregorian 2024.
+query TII
+SELECT 'g', id, epoch(ts_tz)::BIGINT FROM mv_cal_gregorian
+UNION ALL SELECT 'b', id, epoch(ts_tz)::BIGINT FROM mv_cal_buddhist ORDER BY ALL;
+----
+b	1	1704067200
+b	2	1704067200
+b	3	1704067200
+g	1	1704067200
+g	2	1704067200
+g	3	1704067200

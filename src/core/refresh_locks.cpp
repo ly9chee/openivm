@@ -795,8 +795,8 @@ bool TransactionalMVLockState::ToggleCollation(idx_t id) {
 				it->bound_path = make_uniq<ScopedViewSearchPath>(owner, it->search_path);
 			}
 			it->caller_time_zone = SessionTimeZone::Capture(owner);
-			if (!it->time_zone.IsNull() && it->caller_time_zone.setting_index.IsValid()) {
-				owner.config.user_settings.SetUserSetting(it->caller_time_zone.setting_index.GetIndex(), it->time_zone);
+			if (!it->time_zone.IsNull()) {
+				it->caller_time_zone.Pin(owner, it->time_zone);
 			}
 			OPENIVM_DEBUG_PRINT("[COLLATION] Refresh program switched to '%s'\n", it->collation.c_str());
 		} else {

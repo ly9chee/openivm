@@ -1671,7 +1671,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 			probe_collation = make_uniq<ScopedDefaultCollation>(*key_probe_con->context,
 			                                                    Value(Settings::Get<DefaultCollationSetting>(context)));
 			// Key expressions can cast through TIMESTAMPTZ; probe them in the TimeZone the program plans under.
-			SqlUtils::CopySessionSetting(context, *key_probe_con->context, "TimeZone");
+			SqlUtils::CopyTimeZone(context, *key_probe_con->context);
 		}
 	}
 

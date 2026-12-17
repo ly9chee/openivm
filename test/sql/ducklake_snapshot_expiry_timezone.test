@@ -43,3 +43,21 @@ query I
 SELECT count(*) FROM dl.snapshots();
 ----
 1
+
+# The cutoff is a time in the caller's calendar too: Buddhist 2200 is Gregorian 1657, before every snapshot.
+statement ok
+INSERT INTO dl.other VALUES (4);
+
+statement ok
+INSERT INTO dl.other VALUES (5);
+
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => TIMESTAMP '2200-01-01');
+
+query I
+SELECT count(*) FROM dl.snapshots();
+----
+3

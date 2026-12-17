@@ -505,21 +505,28 @@ ScopedDefaultCollation::~ScopedDefaultCollation() {
 }
 
 static constexpr const char *TIME_ZONE_SETTING = "TimeZone";
+static constexpr const char *CALENDAR_SETTING = "Calendar";
+// The calendar of the views that record a TimeZone: ICU's default, which reads local times as the SQL types do.
+static constexpr const char *PINNED_CALENDAR = "gregorian";
 
-SessionTimeZone SessionTimeZone::Capture(ClientContext &context) {
-	SessionTimeZone result;
-	ExtensionOption option;
-	if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(TIME_ZONE_SETTING), option)) {
-		return result;
-	}
-	result.setting_index = option.setting_index;
-	if (result.setting_index.IsValid() && context.config.user_settings.IsSet(result.setting_index.GetIndex())) {
-		context.TryGetCurrentSetting(Identifier(TIME_ZONE_SETTING), result.value);
-	}
-	return result;
+void SqlUtils::CopyTimeZone(ClientContext &from, ClientContext &to) {
+	CopySessionSetting(from, to, TIME_ZONE_SETTING);
+	CopySessionSetting(from, to, CALENDAR_SETTING);
 }
 
-void SessionTimeZone::Restore(ClientContext &context) const {
+static void CaptureSessionSetting(ClientContext &context, const char *name, optional_idx &setting_index, Value &value) {
+	ExtensionOption option;
+	if (!DBConfig::GetConfig(context).TryGetExtensionOption(Identifier(name), option)) {
+		return;
+	}
+	setting_index = option.setting_index;
+	if (setting_index.IsValid() && context.config.user_settings.IsSet(setting_index.GetIndex())) {
+		context.TryGetCurrentSetting(Identifier(name), value);
+	}
+}
+
+// Sets a session value; NULL clears it, so the context follows the database default.
+static void SetSessionSetting(ClientContext &context, const optional_idx &setting_index, const Value &value) {
 	if (!setting_index.IsValid()) {
 		return;
 	}
@@ -529,6 +536,40 @@ void SessionTimeZone::Restore(ClientContext &context) const {
 	} else {
 		settings.SetUserSetting(setting_index.GetIndex(), value);
 	}
+}
+
+SessionTimeZone SessionTimeZone::Capture(ClientContext &context) {
+	SessionTimeZone result;
+	CaptureSessionSetting(context, TIME_ZONE_SETTING, result.setting_index, result.value);
+	CaptureSessionSetting(context, CALENDAR_SETTING, result.calendar_index, result.calendar);
+	return result;
+}
+
+string SessionTimeZone::CreationTimeZone(ClientContext &context) {
+	auto calendar = SqlUtils::GetStringSetting(context, CALENDAR_SETTING, PINNED_CALENDAR);
+	if (!StringUtil::CIEquals(calendar, PINNED_CALENDAR)) {
+		OPENIVM_DEBUG_PRINT("[TIMEZONE] Calendar '%s' leaves the view's TimeZone unpinned\n", calendar.c_str());
+		return "";
+	}
+	return SqlUtils::GetStringSetting(context, TIME_ZONE_SETTING);
+}
+
+void SessionTimeZone::Restore(ClientContext &context) const {
+	SetSessionSetting(context, setting_index, value);
+	SetSessionSetting(context, calendar_index, calendar);
+}
+
+bool SessionTimeZone::Pins(const Value &time_zone) const {
+	if (value.IsNull() || value.ToString() != time_zone.ToString()) {
+		return false;
+	}
+	return !calendar_index.IsValid() ||
+	       (!calendar.IsNull() && StringUtil::CIEquals(calendar.ToString(), PINNED_CALENDAR));
+}
+
+void SessionTimeZone::Pin(ClientContext &context, const Value &time_zone) const {
+	SetSessionSetting(context, setting_index, time_zone);
+	SetSessionSetting(context, calendar_index, Value(PINNED_CALENDAR));
 }
 
 ScopedTimeZone::ScopedTimeZone(ClientContext &context, const Value &time_zone_p) : context(context) {
@@ -542,11 +583,11 @@ ScopedTimeZone::ScopedTimeZone(ClientContext &context, const Value &time_zone_p)
 		                            "setting is not available. Load the icu extension (LOAD icu) and retry",
 		                            time_zone_p.ToString());
 	}
-	if (!previous.value.IsNull() && previous.value.ToString() == time_zone_p.ToString()) {
+	if (previous.Pins(time_zone_p)) {
 		return;
 	}
 	time_zone = time_zone_p;
-	context.config.user_settings.SetUserSetting(previous.setting_index.GetIndex(), time_zone);
+	previous.Pin(context, time_zone);
 	applied = true;
 	OPENIVM_DEBUG_PRINT("[TIMEZONE] Using TimeZone '%s' instead of '%s'\n", time_zone.ToString().c_str(),
 	                    previous.value.ToString().c_str());

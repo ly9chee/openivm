@@ -828,7 +828,7 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		fresh_connection.emplace(*context.db);
 	}
 	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
-	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
+	SqlUtils::CopyTimeZone(context, *exec_con.context);
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation and TimeZone; GenerateRefreshSQL plans under them too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
@@ -1238,14 +1238,19 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			                    SqlUtils::ReplaceAllOccurrences(error, vn, probe_meta.GetViewSQLName(vn)));
 		}
 		if (!after_hook.empty()) {
-			// Hooks are user SQL: they run under the caller's collation and TimeZone, not the view's.
+			// Hooks are user SQL: they run under the caller's collation, TimeZone and Calendar, not the view's.
 			ScopedDefaultCollation hook_collation(*exec_con.context,
 			                                      Value(Settings::Get<DefaultCollationSetting>(context)));
-			Value caller_timezone;
-			context.TryGetCurrentSetting(Identifier("TimeZone"), caller_timezone);
-			ScopedTimeZone hook_timezone(*exec_con.context, caller_timezone);
-			SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
-			                                              display_name);
+			auto view_timezone = SessionTimeZone::Capture(*exec_con.context);
+			SessionTimeZone::Capture(context).Restore(*exec_con.context);
+			try {
+				SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
+				                                              display_name);
+			} catch (...) {
+				view_timezone.Restore(*exec_con.context);
+				throw;
+			}
+			view_timezone.Restore(*exec_con.context);
 		}
 
 		// Transactional DuckLake reads all happened before this point, so verify before
@@ -1607,7 +1612,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		if (full_refresh_plan->empty()) {
 			return false;
 		}
-		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+		SqlUtils::CopyTimeZone(context, *con.context);
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
 		ScopedTimeZone creation_timezone(*con.context, metadata.GetCreationTimeZone(view_name));
 		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
@@ -1995,7 +2000,7 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
-	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+	SqlUtils::CopyTimeZone(context, *con.context);
 	SqlUtils::CopyDefaultCollation(context, *con.context);
 	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);
@@ -2459,8 +2464,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
 			    !creation_search_path.IsNull() ||
-			    (!creation_timezone.IsNull() && (caller_timezone.value.IsNull() ||
-			                                     caller_timezone.value.ToString() != creation_timezone.ToString()))) {
+			    (!creation_timezone.IsNull() && !caller_timezone.Pins(creation_timezone))) {
 				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(
 				    creation_collation.ToString(), std::move(creation_search_path), std::move(creation_timezone));
 				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";

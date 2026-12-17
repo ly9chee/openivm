@@ -301,15 +301,15 @@ string SparkPortableRefreshSQL(string sql) {
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	// Per-call compile context (target dialect, compile_only, cascade hints) is
 	// carried by CompileFacts — see compile_facts.hpp. Only the remaining
-	// session-scoped planning settings and TimeZone (which can be folded into
-	// the plan) still need to be mirrored onto the fresh planning connection.
+	// session-scoped planning settings, TimeZone and Calendar (which can be folded
+	// into the plan) still need to be mirrored onto the fresh planning connection.
 	static const char *PLANNING_SETTINGS[] = {
 	    "openivm_adaptive_refresh",        "openivm_cost_decay",
 	    "openivm_skip_empty_deltas",       "openivm_fk_pruning",
 	    "openivm_ducklake_nterm",          "openivm_regular_nterm",
 	    "openivm_regular_nterm_left",      "TimeZone",
 	    "openivm_late_append_window_trim", "openivm_spark_expression_markers",
-	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
+	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING, "Calendar",
 	};
 	for (auto setting_name : PLANNING_SETTINGS) {
 		SqlUtils::CopySessionSetting(from, to, setting_name);

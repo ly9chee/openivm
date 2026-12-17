@@ -271,9 +271,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
-	// Refreshes plan and run under the recorded TimeZone, so classification may treat casts that read it as stable.
-	const auto creation_timezone = SqlUtils::GetStringSetting(context, "TimeZone");
+	// Refreshes plan and run under the recorded TimeZone and the Gregorian calendar, so classification may treat casts
+	// that read them as stable. Captured once, like the collation, for planning and the program's executors
+	// (OPENIVM_DDL_TIMEZONE_PREFIX).
+	const auto creation_timezone = SessionTimeZone::CreationTimeZone(context);
 	const bool pinned_timezone = !creation_timezone.empty();
+	ScopedTimeZone planning_timezone(context, pinned_timezone ? Value(creation_timezone) : Value());
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto statement = dynamic_cast<SQLStatement *>(parse_data_ref.statement.get());
 
@@ -2750,6 +2753,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
 	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
+	if (pinned_timezone) {
+		result.parameters.push_back(Value(string(OPENIVM_DDL_TIMEZONE_PREFIX) + creation_timezone));
+	}
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -3428,7 +3434,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
 			statement.plan =
-			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters),
+			                         ProgramCreationTimeZone(get.parameters));
 			return;
 		}
 	}
