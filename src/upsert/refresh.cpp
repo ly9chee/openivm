@@ -1859,6 +1859,7 @@ struct PipelineBinding {
 	string sql_name;
 	string query;
 	Value search_path;
+	Value time_zone;
 };
 
 static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const MetadataLocation &metadata_location,
@@ -1869,7 +1870,8 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 		keys.emplace_back(node);
 	}
 	auto rows =
-	    con.Query("SELECT view_name, view_catalog, view_schema, view_sql_name, sql_string, creation_search_path FROM " +
+	    con.Query("SELECT view_name, view_catalog, view_schema, view_sql_name, sql_string, creation_search_path, "
+	              "creation_timezone FROM " +
 	                  metadata_location.Table(openivm::VIEWS_TABLE) +
 	                  " WHERE view_name COLLATE \"binary\" IN (SELECT unnest($1::VARCHAR[]))",
 	              Value::LIST(LogicalType::VARCHAR, std::move(keys)));
@@ -1887,7 +1889,8 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 			}
 			bindings.emplace(row.GetValue(0).ToString(),
 			                 PipelineBinding {StringValue::Get(catalog), StringValue::Get(schema),
-			                                  StringValue::Get(name), StringValue::Get(query), row.GetValue(5)});
+			                                  StringValue::Get(name), StringValue::Get(query), row.GetValue(5),
+			                                  row.GetValue(6)});
 		}
 	}
 	rows.reset();
@@ -1903,10 +1906,13 @@ static void BindPipelineViews(Connection &con, RefreshMetadata &metadata, const 
 			binding.schema = std::move(location.schema_name);
 			binding.sql_name = metadata.GetViewSQLName(node);
 			binding.query = metadata.GetViewQuery(node, binding.search_path);
+			binding.time_zone = metadata.GetCreationTimeZone(node);
 		}
 		auto display_name = binding.schema + "." + binding.sql_name;
 		{
+			// A stored definition binds as its refresh will: under the view's search path and TimeZone.
 			ScopedViewSearchPath binding_path(*con.context, binding.search_path);
+			ScopedTimeZone binding_timezone(*con.context, binding.time_zone);
 			BindQueryOrThrow(con, binding.query, display_name);
 		}
 		BindQueryOrThrow(con, "SELECT * FROM " + SqlUtils::FullName(binding.catalog, binding.schema, binding.sql_name),

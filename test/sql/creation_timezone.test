@@ -408,3 +408,52 @@ DELETE FROM openivm_refresh_hooks;
 
 statement ok
 SET TimeZone = 'UTC';
+
+# The pipeline preflight binds each stored definition as its refresh does, under the view's TimeZone: this
+# definition names its source table through the setting.
+statement ok
+CREATE TABLE "UTC" (id INT, v INT);
+
+statement ok
+INSERT INTO "UTC" VALUES (1, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_zone_table AS
+    SELECT id, v FROM query_table(current_setting('TimeZone')) WHERE random() >= 0;
+
+query IT
+SELECT type, creation_timezone FROM openivm_views WHERE view_sql_name = 'mv_zone_table';
+----
+3	UTC
+
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+INSERT INTO "UTC" VALUES (2, 20), (3, 30);
+
+statement ok
+DELETE FROM "UTC" WHERE id = 1;
+
+statement ok
+PRAGMA refresh_pipeline('mv_zone_table');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_zone_table EXCEPT ALL SELECT id, v FROM "UTC")),
+       (SELECT count(*) FROM (SELECT id, v FROM "UTC" EXCEPT ALL SELECT * FROM mv_zone_table));
+----
+0	0
+
+query II
+SELECT id, v FROM mv_zone_table ORDER BY ALL;
+----
+2	20
+3	30
+
+query T
+SELECT current_setting('TimeZone');
+----
+Asia/Tokyo
+
+statement ok
+SET TimeZone = 'UTC';
