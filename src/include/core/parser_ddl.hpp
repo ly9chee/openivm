@@ -26,9 +26,6 @@ static constexpr const char *OPENIVM_DDL_TIMEZONE_PREFIX = "openivm_creation_tim
 static constexpr const char *OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX = "openivm_create_delta_from_data:";
 static constexpr const char *OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX = "openivm_snapshot_publication:";
 static constexpr const char *OPENIVM_DDL_RECLASSIFICATION_PUBLISH = "openivm_reclassification_publish";
-// Test-only: at this point of a staged program planned with openivm_test_fail_point naming it, a concurrent_commit_*
-// point commits openivm_test_concurrent_sql from another connection, and any other point fails the program.
-static constexpr const char *OPENIVM_DDL_TEST_POINT_PREFIX = "openivm_test_point:";
 // One statement of a staged program to archive, as compiled. Executor operations
 // above are archived as the SQL they executed.
 static constexpr const char *OPENIVM_DDL_ARCHIVE_STATEMENT_PREFIX = "openivm_archive_statement:";

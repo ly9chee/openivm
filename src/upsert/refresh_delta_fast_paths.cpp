@@ -2,7 +2,6 @@
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
-#include "core/published_view.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/main/connection.hpp"
 
@@ -115,27 +114,6 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
 	activity.ok = stats.ok;
 	activity.has_changes = stats.total > 0;
 	return activity;
-}
-
-bool PublicationPredatesMaintenance(ClientContext &context, Connection &con, const DuckLakeSourceLocation &maintenance,
-                                    int64_t published) {
-	auto view_name = PublishedSourceViewName(maintenance.table_name);
-	// A transaction that reads the current publication reads the state the registry describes: a refresh
-	// that committed maintenance changes after this pin has either republished or is still marked.
-	if (published < 0 ||
-	    published == PublishedSnapshot(*con.context, maintenance.catalog_name, maintenance.schema_name, view_name)) {
-		return false;
-	}
-	// An older transaction is still consistent when the maintenance table did not change between the pin it
-	// reads and its own snapshot.
-	auto snapshot = RefreshMetadata(con, &context).GetCurrentDuckLakeSnapshot(maintenance.catalog_name);
-	auto table_id = RefreshMetadata(con).GetDuckLakeTableIdAt(maintenance.catalog_name, maintenance.schema_name,
-	                                                          maintenance.table_name, published);
-	auto activity = ProbeDuckLakeTableChanges(con, maintenance, table_id, published, snapshot);
-	OPENIVM_DEBUG_PRINT("[REFRESH] Transaction reads publication %s at pin %lld, lake at %lld: changed=%d\n",
-	                    view_name.c_str(), static_cast<long long>(published), static_cast<long long>(snapshot),
-	                    !activity.ok || activity.has_changes);
-	return !activity.ok || activity.has_changes;
 }
 
 // Records a source. One whose changes could not be verified (`!ok`) counts as changed with deletes.

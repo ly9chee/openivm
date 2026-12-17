@@ -253,10 +253,6 @@ INSERT INTO dl.pk_securities VALUES ('A', 500), ('B', 600);
 statement ok
 INSERT INTO dl.pk_holdings VALUES (10, 20, 1, 'A', 5), (30, 20, 2, 'B', 9);
 
-# Key-scoped publication is part of the physical publication protocol.
-statement ok
-SET openivm_snapshot_publication = false;
-
 statement ok
 CREATE MATERIALIZED VIEW dl.projection_key_holdings AS
     SELECT
@@ -270,9 +266,6 @@ CREATE MATERIALIZED VIEW dl.projection_key_holdings AS
     JOIN dl.pk_trades pt ON h.previous_trade_id = pt.trade_id
     JOIN dl.pk_accounts a ON h.account_id = a.account_id
     JOIN dl.pk_securities s ON h.symbol = s.symbol;
-
-statement ok
-RESET openivm_snapshot_publication;
 
 query I
 SELECT lineage_json LIKE '{"v":1,"items":[{"k":"projection_key"%' FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_70726f6a656374696f6e5f6b65795f686f6c64696e6773_';

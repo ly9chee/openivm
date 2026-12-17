@@ -5,7 +5,6 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
-#include "core/attachment_uses.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
@@ -34,7 +33,6 @@
 #include "core/time_travel_pins.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_compiler.hpp"
-#include "upsert/refresh_internal.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -284,14 +282,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	ParserExtensionPlanResult result;
 
 	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
-	// Planning and the staged program read and write the view's catalog, its metadata and its sources by name, in
-	// several transactions: DETACH of them is refused until this statement ends.
-	unique_ptr<AttachmentUse> planning_attachment_use;
-	auto &attachment_use = QueryAttachmentUses::Use(context,
-	                                                string(parse_data_ref.is_replace ? "replace" : "create") +
-	                                                    " materialized view '" + parse_data_ref.target_name + "'",
-	                                                planning_attachment_use);
-	attachment_use.Add(target.catalog_name, AttachmentUse::TransactionAttachment(context, target.catalog_name));
 	// Apply a newly configured metadata schema before reading metadata: move existing
 	// metadata there, or create it for a catalog's first materialized view.
 	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, true);
@@ -303,8 +293,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	MetadataLocator::RejectExplicitTransaction(context, metadata_location, target.catalog_name,
 	                                           "CREATE MATERIALIZED VIEW");
 	metadata_location = RefreshMetadata::UseCatalog(context, con, target.catalog_name);
-	attachment_use.Add(metadata_location.catalog,
-	                   AttachmentUse::TransactionAttachment(context, metadata_location.catalog));
 
 	bool remote_metadata = metadata_location.explicit_placement && !metadata_location.IsNative();
 	TransactionalMVLockState::ShareMutationOwner(context, *con.context);
@@ -416,9 +404,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// placement of its existing tables, so dependants keep reading the same relations.
 	auto internal_schema_setting = SqlUtils::GetStringSetting(context, openivm::INTERNAL_SCHEMA_SETTING);
 	string internal_schema = internal_schema_setting;
-	// CREATE OR REPLACE of a name no materialized view holds yet creates one.
-	const bool replaces_view = parse_data_ref.is_replace && !metadata.GetViewQuery(view_name).empty();
-	if (replaces_view) {
+	if (parse_data_ref.is_replace && !metadata.GetViewQuery(view_name).empty()) {
 		internal_schema = metadata.GetInternalSchema(view_name);
 	}
 	if (StringUtil::CIEquals(internal_schema, view_target_schema)) {
@@ -457,17 +443,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    parse_data_ref.is_replace && !target_is_ducklake &&
 	    SharesNativePublicationStorage(context, internal_target_catalog, internal_target_schema, view_name);
 	string qvn = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
-	// CREATE OR REPLACE of a name that holds no materialized view yet creates one as CREATE does, with its cleanup.
-	bool staged_cross_catalog_replace = target_is_ducklake && replaces_view;
+	bool staged_cross_catalog_replace = target_is_ducklake && parse_data_ref.is_replace;
 	auto replaced_auxiliary_tables =
 	    parse_data_ref.is_replace ? metadata.GetAuxiliaryTables(view_name) : vector<string>();
 	auto replaced_sources = parse_data_ref.is_replace
 	                            ? metadata.GetDeltaSources(view_name, view_target_catalog, view_target_schema)
 	                            : vector<RefreshMetadata::DeltaSource>();
-	// The program drops the delta tables of sources the replacement no longer reads, by name.
-	for (auto &source : replaced_sources) {
-		attachment_use.Add(source.catalog_name, AttachmentUse::TransactionAttachment(context, source.catalog_name));
-	}
 	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
 	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
 	auto finish_reclassification = [&](const string &assignments = "", bool stays_full = false) {
@@ -478,12 +459,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
 		return std::move(result);
 	};
-	// A replacement keeps the publication mode of the view it replaces.
-	const bool replaced_snapshot_publication =
-	    staged_cross_catalog_replace &&
-	    IsSnapshotPublication(context, internal_target_catalog, internal_target_schema, view_name);
-	if (replaced_snapshot_publication && parse_data_ref.reclassify) {
-		return finish_reclassification();
+	if (staged_cross_catalog_replace &&
+	    IsSnapshotPublication(context, internal_target_catalog, internal_target_schema, view_name)) {
+		if (parse_data_ref.reclassify) {
+			return finish_reclassification();
+		}
+		throw NotImplementedException("CREATE OR REPLACE is not supported for "
+		                              "snapshot-published materialized views");
 	}
 	string staged_data_table = "openivm_stage_" + view_name;
 	string staged_qdt = internal_catalog_prefix + SqlUtils::QuoteIdentifier(staged_data_table);
@@ -524,31 +506,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			}
 			throw CatalogException("%s \"%s\" already exists in \"%s\".\"%s\"", kind, sql_view_name,
 			                       view_target_catalog, view_target_schema);
-		}
-	}
-	if (target_is_ducklake && parse_data_ref.is_replace && !replaces_view) {
-		// CREATE OR REPLACE of a name that holds no materialized view creates one as CREATE does. Its DuckLake program
-		// cannot drop a table or plain view of that name and bring it back if the load then fails: refuse instead.
-		// The objects an interrupted CREATE of this view retained are replaced, as recovery with CREATE OR REPLACE
-		// does (docs/internals/metadata-placement.md): a view that reads its retained maintenance table or publication.
-		// A view of the name created after the interruption, while the name was free, is the user's.
-		auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, view_target_catalog, view_target_schema,
-		                                   sql_view_name);
-		bool retained_by_create = false;
-		if (entry && entry->type == CatalogType::VIEW_ENTRY) {
-			auto definition = entry->Cast<ViewCatalogEntry>().ToSQL();
-			for (auto &internal : {data_table, PublishedViewName(view_name)}) {
-				retained_by_create = retained_by_create || (RelationExists(context, internal_target_catalog,
-				                                                           internal_target_schema, internal) &&
-				                                            StringUtil::Contains(definition, internal));
-			}
-		}
-		if (entry && !retained_by_create) {
-			throw CatalogException(
-			    "Cannot CREATE OR REPLACE MATERIALIZED VIEW \"%s\": %s \"%s\" in \"%s\".\"%s\" is not a "
-			    "materialized view. Drop it first.",
-			    sql_view_name, entry->type == CatalogType::TABLE_ENTRY ? "table" : "view", sql_view_name,
-			    view_target_catalog, view_target_schema);
 		}
 	}
 
@@ -855,14 +812,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		StripPublicationModifiers(context, analysis_query, analysis_names, analysis_suffix, analysis_order);
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog, pinned_timezone);
-	for (const auto &entry : facts.source_table_info) {
-		attachment_use.Add(entry.second.catalog_name,
-		                   AttachmentUse::TransactionAttachment(context, entry.second.catalog_name));
-	}
-	for (const auto &entry : facts.ducklake_table_info) {
-		attachment_use.Add(entry.second.catalog_name,
-		                   AttachmentUse::TransactionAttachment(context, entry.second.catalog_name));
-	}
 	if (has_query_dependent_binding) {
 		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");
@@ -934,8 +883,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
 			// parent has not published, and its recovery would not repeat them for this view.
 			auto parent = PublishedSourceViewName(source.table_name);
-			// Before the registry read, so that read is of a state no older than this transaction's snapshot.
-			auto published = PublishedSnapshot(context, source.catalog_name, source.schema_name, parent);
 			Connection parent_con(*context.db);
 			// A source view registers with its own catalog, which can be another registry than this view's.
 			auto parent_location = StringUtil::CIEquals(source.catalog_name, internal_target_catalog)
@@ -951,15 +898,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				                       "interrupted refresh. Refresh '%s' first",
 				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent),
 				                       RefreshMetadata::KeyDisplayName(parent));
-			}
-			// The registry describes the lake now. An older transaction can still read the snapshot an
-			// interrupted refresh left, after that refresh has recovered.
-			if (PublicationPredatesMaintenance(
-			        context, parent_con, {source.catalog_name, source.schema_name, source.table_name}, published)) {
-				throw CatalogException("Cannot create materialized view '%s': this transaction started before its "
-				                       "source materialized view '%s' published its last refresh. Create it in a "
-				                       "new transaction",
-				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent));
 			}
 			view_query = SqlUtils::ReplaceTableReferences(
 			    view_query, entry.first,
@@ -1669,15 +1607,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		dependency_metadata.SnapshotTransaction(context);
 		auto transaction_state = TransactionalMVMetadataState::TryGet(context);
 		has_downstream_views = dependency_metadata.HasDownstreamViews(view_name, true, transaction_state);
-		if (replaced_snapshot_publication &&
-		    (has_downstream_views ||
-		     dependency_metadata.HasSnapshotPublicationConsumers(view_name, transaction_state))) {
-			// Dependent views read this view's maintenance changes and bind its publication schema; a
-			// replacement would have to carry both across the swap, as the physical publication does.
-			throw NotImplementedException(
-			    "CREATE OR REPLACE is not supported for a snapshot-published materialized view with dependent "
-			    "views. Drop and create it, or create it with SET openivm_snapshot_publication = false");
-		}
 		preserve_consumer_deltas =
 		    !target_is_ducklake && dependency_metadata.HasDownstreamViews(view_name, false, transaction_state);
 	}
@@ -1820,19 +1749,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		ddl.push_back(string(replaced_shared_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + qdt);
 		ddl.push_back("DROP TABLE IF EXISTS " + qdv_drop);
-		if (target_is_ducklake) {
-			// A publication an interrupted CREATE of this view retained: the program creates it anew.
-			auto retained_publication =
-			    SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, internal_target_catalog,
-			                          internal_target_schema, PublishedViewName(view_name));
-			if (retained_publication) {
-				ddl.push_back(string(retained_publication->type == CatalogType::VIEW_ENTRY ? "DROP VIEW IF EXISTS "
-				                                                                           : "DROP TABLE IF EXISTS ") +
-				              published);
-			}
-			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix +
-			              SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(PublishedViewName(view_name))));
-		}
 		for (auto &aux_table : replaced_auxiliary_tables) {
 			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
 		}
@@ -1967,20 +1883,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                       string(openivm::VIEWS_TABLE) + " WHERE view_name = '" +
 			                       SqlUtils::EscapeSingleQuotes(t) + "'");
 		}
-	}
-
-	const bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
-	                                      (view_catalog_prefix.empty() || view_target_catalog == default_db);
-	const bool batch_ducklake_creation = target_is_ducklake && !replaces_view;
-	// The initial load, auxiliary state included, reads every source in one transaction, and the DuckLake snapshots
-	// that transaction reads become the sources' watermarks (create_mv_snapshot_metadata): a write committed after
-	// them is pending for the first refresh. A batched DuckLake creation keeps the transaction open until its
-	// physical commit; another staged program commits it after the load. A caller-transaction program runs in one
-	// transaction anyway.
-	const bool load_in_transaction =
-	    !caller_transactional_ddl && (batch_ducklake_creation || !facts.ducklake_table_info.empty());
-	if (load_in_transaction) {
-		ddl.push_back("BEGIN TRANSACTION");
 	}
 
 	// DISTINCT_INCREMENTAL: create the per-tuple count auxiliary table and store its
@@ -2247,8 +2149,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
 	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true) && !analysis.found_left_join &&
 	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
-	// A batched creation keeps the initial data and publication in one DuckLake commit, the transaction of the load.
-	// Native metadata remains outside it, as required across catalogs.
+	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
+	if (batch_ducklake_creation) {
+		// Keep the initial data and publication in one DuckLake commit. Native
+		// metadata remains outside this transaction, as required across catalogs.
+		ddl.push_back("BEGIN TRANSACTION");
+	}
 	if (!creation_search_path.IsNull()) {
 		ddl.push_back("SET search_path = " + creation_search_path.ToSQLString());
 	} else if (caller_location_differs) {
@@ -2292,61 +2198,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			emit_initial_ctas("create table " + initial_load_target + " as " + initial_query);
 		}
 	}
-	if (staged_cross_catalog_replace && !parse_data_ref.reclassify) {
-		// Recovery from the mark set below recomputes the replaced definition into the existing data table, by
-		// position. A replacement that changed the table's columns would convert the old rows to the new types (DOUBLE
-		// 1.25 into INTEGER 1), so it is refused before the swap. The staged table has the layout the swap would give.
-		auto columns = [&](const string &table) {
-			return "(SELECT system.main.list(system.main.\"row\"(column_name, data_type) ORDER BY column_index) FROM "
-			       "system.main.duckdb_columns() WHERE system.main.lower(database_name) = system.main.lower(" +
-			       Value(internal_target_catalog).ToSQLString() +
-			       ") AND system.main.lower(schema_name) = system.main.lower(" +
-			       Value(internal_target_schema).ToSQLString() + ") AND table_name = " + Value(table).ToSQLString() +
-			       ")";
-		};
-		auto quoted_view = SqlUtils::QuoteIdentifier(sql_view_name);
-		auto message = "Cannot CREATE OR REPLACE MATERIALIZED VIEW " + quoted_view +
-		               ": the new query changes the columns OpenIVM stores for the view (names, order or types). A "
-		               "DuckLake materialized view can only be replaced by a query with the same columns. Run DROP "
-		               "MATERIALIZED VIEW " +
-		               quoted_view + " and CREATE it again.";
-		// Either list is NULL when its table is not found: refuse then too.
-		auto staged_columns = columns(staged_data_table);
-		auto existing_columns = columns(data_table);
-		ddl.push_back("SELECT CASE WHEN " + staged_columns + " IS NULL OR " + existing_columns + " IS NULL OR " +
-		              staged_columns + " IS DISTINCT FROM " + existing_columns + " THEN system.main.error(" +
-		              Value(message).ToSQLString() + ") END");
-	}
-	// The snapshot of each DuckLake source catalog the load read, kept in a variable of the program's connection
-	// until the watermarks are written.
-	map<string, string> load_snapshot_variables;
-	if (load_in_transaction) {
-		for (auto &entry : snapshot_update_tables_by_catalog) {
-			load_snapshot_variables.emplace(entry.first, "");
-		}
-		idx_t index = 0;
-		for (auto &entry : load_snapshot_variables) {
-			entry.second = "openivm_load_snapshot_" + to_string(index++);
-			ddl.push_back("SET VARIABLE " + entry.second + " = (SELECT id FROM " +
-			              SqlUtils::QuoteIdentifier(entry.first) + ".current_snapshot())");
-		}
-		if (!batch_ducklake_creation) {
-			ddl.push_back("COMMIT");
-		}
-	}
 	if (staged_cross_catalog_replace) {
 		// DuckDB cannot make the DuckLake objects and native metadata atomic
 		// together. Materialize the expensive replacement under an unpublished
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
-		} else {
-			// The replacement changes the view's tables and publication before its metadata, watermarks included,
-			// is rewritten. Mark the view first, durably: if the program stops in between, the next refresh
-			// recomputes the view from the definition its metadata still holds instead of applying source changes
-			// the replacement's rows already contain. The rewritten metadata clears the mark.
-			ddl.push_back("UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-			              " SET refresh_in_progress = true WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
@@ -2471,23 +2328,15 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			ddl.push_back("DROP TABLE IF EXISTS " + published);
 			ddl.push_back("DROP TABLE IF EXISTS " + published_delta);
 		}
-		// HAVING and ORDER BY/LIMIT publish a filtered or ranked relation, which needs its own table.
-		bool snapshot_publication =
-		    target_is_ducklake && !spark_schema_only && having_where.empty() && top_k_view_suffix.empty() &&
-		    (replaces_view ? replaced_snapshot_publication
-		                   : SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", true));
-		if (replaced_snapshot_publication && !snapshot_publication) {
-			throw NotImplementedException("CREATE OR REPLACE cannot give a snapshot-published materialized view a "
-			                              "HAVING or ORDER BY/LIMIT publication. Drop and create it instead");
-		}
+		bool snapshot_publication = target_is_ducklake && !spark_schema_only && !parse_data_ref.is_replace &&
+		                            having_where.empty() && top_k_view_suffix.empty() &&
+		                            SqlUtils::GetBoolSetting(context, "openivm_snapshot_publication", false);
 		if (snapshot_publication) {
-			if (batch_ducklake_creation) {
-				// Time travel reads within a maintenance write transaction see pending
-				// changes. Pin only committed maintenance, then create the public
-				// objects. A replacement's staged statements have already committed.
-				ddl.push_back("COMMIT");
-				ddl.push_back("BEGIN TRANSACTION");
-			}
+			// Time travel reads within a maintenance write transaction see pending
+			// changes. Pin only committed maintenance, then create the public
+			// objects.
+			ddl.push_back("COMMIT");
+			ddl.push_back("BEGIN TRANSACTION");
 			ddl.push_back(EncodeDDLOperation(OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX,
 			                                 {view_target_catalog, published, qdt, published_query}));
 		} else if (!share_native_storage) {
@@ -2506,7 +2355,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			              " AS SELECT *, 1::INTEGER AS openivm_multiplicity, " + string(openivm::UTC_NOW_SQL) +
 			              " AS openivm_timestamp FROM " + published + " LIMIT 0");
 		}
-		if (parse_data_ref.is_replace && !snapshot_publication && (!target_is_ducklake || replaces_view)) {
+		if (parse_data_ref.is_replace) {
 			ddl.push_back(BuildPublishViewSQL(
 			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
 			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,
@@ -2625,8 +2474,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (allocated) {
 			TransactionalMVLockState::Get(context).RecordSourceDeltaAllocation(
 			    {source_metadata_key(source, SqlUtils::DeltaName(table_name)), "duckdb", source.catalog_name,
-			     source.schema_name, placement.schema_name, placement.table_name},
-			    attachment_use.Attachment(source.catalog_name));
+			     source.schema_name, placement.schema_name, placement.table_name});
 		}
 		if (!context.transaction.IsAutoCommit() &&
 		    (!SqlUtils::TryGetTable(context, source.catalog_name, placement.schema_name, placement.table_name) ||
@@ -2673,23 +2521,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back("use " + default_catalog_schema);
 	}
 
-	// Test-only points of a staged program (OPENIVM_DDL_TEST_POINT_PREFIX).
-	auto add_test_point = [&](const char *point) {
-		if (!caller_transactional_ddl && MetadataLocator::TestPoint(context, point)) {
-			ddl.push_back(string(OPENIVM_DDL_TEST_POINT_PREFIX) + point);
-		}
-	};
-	add_test_point("concurrent_commit_before_create_watermarks");
-	add_test_point("create_interrupted_before_watermarks");
 	// Record source-table metadata only after physical MV objects exist. If a later
 	// DuckLake publish fails, the DDL executor removes these rows before the retry.
 	add_profile_marker("create_mv_source_metadata", "rows=" + to_string(source_metadata_ddl.size()));
-	// A DuckLake view's physical objects are committed; register their native metadata atomically, without a
-	// separate durable commit for every row and watermark. A replacement's sources, watermarks, definition and
-	// auxiliary metadata thus change together: a program that stops before the commit leaves the replaced view's
-	// metadata, marked for recompute.
-	const bool metadata_in_transaction = target_is_ducklake;
-	if (metadata_in_transaction) {
+	if (batch_ducklake_creation) {
+		// Physical objects are committed; register their native metadata atomically
+		// without paying a separate durable commit for every row and watermark.
 		ddl.push_back("BEGIN TRANSACTION");
 	}
 	if (staged_cross_catalog_replace) {
@@ -2722,13 +2559,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// or current_catalog. For cross-system MVs (native MV reading from dl.*),
 		// view_catalog_prefix is empty and current_catalog is the physical-default
 		// (e.g. the file DB) which doesn't have `current_snapshot()`.
-		auto load_snapshot = load_snapshot_variables.find(entry.first);
-		auto snapshot_sql = load_snapshot != load_snapshot_variables.end()
-		                        ? "system.main.getvariable('" + load_snapshot->second + "')"
-		                        : "(SELECT id FROM " + SqlUtils::QuoteIdentifier(entry.first) + ".current_snapshot())";
-		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = " + snapshot_sql +
-		              " WHERE view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) +
-		              "' AND table_name COLLATE \"binary\" IN (" + StringUtil::Join(table_literals, ", ") + ")");
+		string snapshot_catalog = SqlUtils::QuoteIdentifier(entry.first);
+		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = (SELECT id FROM " +
+		              snapshot_catalog + ".current_snapshot()) WHERE view_name = '" +
+		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name COLLATE \"binary\" IN (" +
+		              StringUtil::Join(table_literals, ", ") + ")");
 	}
 
 	// Publish the MV metadata last. CREATE MV touches both the physical DuckDB catalog
@@ -2742,7 +2577,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Snapshot physical placements before deleting old ownership. Retained sources
 	// still use the same delta; removed sources can be dropped only when no other
 	// view in any metadata catalog owns them. The mutation gate protects this check.
-	vector<string> source_cleanup_ddl;
 	for (auto &old_source : replaced_sources) {
 		bool retained = false;
 		for (auto &source_entry : source_table_info) {
@@ -2770,24 +2604,22 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		    !StringUtil::CIEquals(old_source.catalog_name, default_db)) {
 			// DuckDB cannot write two native catalogs in one transaction. Delete an
 			// external orphan only after publication commits; rollback discards it.
-			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(
-			    old_source, attachment_use.Attachment(old_source.catalog_name));
+			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(old_source);
 		} else {
-			source_cleanup_ddl.push_back(std::move(cleanup));
+			ddl.push_back(cleanup);
 		}
 	}
-	if (metadata_in_transaction) {
-		add_test_point("create_interrupted_before_metadata_commit");
+	if (batch_ducklake_creation) {
 		add_profile_marker("create_mv_metadata_commit");
 		ddl.push_back("COMMIT");
 	}
-	// Source catalogs are other databases than the metadata's: drop unused deltas after its commit.
-	ddl.insert(ddl.end(), source_cleanup_ddl.begin(), source_cleanup_ddl.end());
 	add_cleanup(SqlUtils::DeleteViewRowsSQL(openivm::MV_DEPS_TABLE, view_name, "child_view"));
 	add_cleanup(SqlUtils::DeleteViewRowsSQL(openivm::VIEWS_TABLE, view_name));
 
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Compiled %lu DDL queries for bind phase\n", (unsigned long)ddl.size());
 
+	bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
+	                                (view_catalog_prefix.empty() || view_target_catalog == default_db);
 	// The view-specific program (everything after the system tables) in execution order.
 	// Caller-transaction programs are archived exactly as rendered for execution. Staged
 	// programs keep the operations the DDL executor resolves from catalog state at
@@ -2801,7 +2633,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
-		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_TEST_POINT_PREFIX) ||
 		    ddl[i] == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
 			continue;
 		}

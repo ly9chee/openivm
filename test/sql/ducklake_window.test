@@ -556,17 +556,7 @@ WHERE view_sql_name = 'window_alias_mv' AND operation = 'refresh'
 ----
 1
 
-# Force a refresh at the consumed watermark without any intervening write. A snapshot publication
-# commits its pin after the maintenance commit; an empty refresh moves the watermark past it.
-statement ok
-PRAGMA refresh('dl.window_alias_mv');
-
-query II
-SELECT (SELECT count(*) FROM (FROM dl.window_alias_mv EXCEPT ALL FROM window_alias_expected)),
-       (SELECT count(*) FROM (FROM window_alias_expected EXCEPT ALL FROM dl.window_alias_mv));
-----
-0	0
-
+# Force a refresh at the consumed watermark without any intervening write.
 query I
 SELECT (last_snapshot_id = (SELECT id FROM dl.current_snapshot()))::INTEGER
 FROM openivm_delta_tables JOIN openivm_views USING (view_name)

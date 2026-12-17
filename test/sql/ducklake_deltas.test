@@ -244,17 +244,6 @@ WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f7265706c61795f73616c6573_';
 ----
 true
 
-# A snapshot publication commits its pin after the maintenance commit; the next empty refresh moves the
-# watermark past that pin-only snapshot.
-statement ok
-PRAGMA refresh('mv_replay_sales');
-
-query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_replay_sales EXCEPT ALL SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.replay_sales GROUP BY region)),
-       (SELECT count(*) FROM (SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.replay_sales GROUP BY region EXCEPT ALL SELECT * FROM dl.mv_replay_sales));
-----
-0	0
-
 statement ok
 CREATE TEMP TABLE replay_after_delete AS
 SELECT last_snapshot_id AS snap
@@ -841,13 +830,13 @@ CREATE TABLE openivm_compiled_statements (view_name varchar, operation varchar, 
     sql varchar CHECK (operation <> 'create'), primary key (view_name, operation, version, stmt_order));
 
 statement error
-CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total, COUNT(*) AS cnt FROM dl.arch_lake WHERE val > 0 GROUP BY grp;
+CREATE OR REPLACE MATERIALIZED VIEW dl.mv_arch_lake AS SELECT grp, SUM(val) AS total FROM dl.arch_lake GROUP BY grp;
 ----
 committed, but OpenIVM could not archive its compiled SQL
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake WHERE val > 0 GROUP BY grp)),
-       (SELECT count(*) FROM (SELECT grp, SUM(val), COUNT(*) FROM dl.arch_lake WHERE val > 0 GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.mv_arch_lake EXCEPT ALL SELECT grp, SUM(val) FROM dl.arch_lake GROUP BY grp)),
+       (SELECT count(*) FROM (SELECT grp, SUM(val) FROM dl.arch_lake GROUP BY grp EXCEPT ALL SELECT * FROM dl.mv_arch_lake));
 ----
 0	0
 
@@ -1280,7 +1269,6 @@ WHERE v.view_sql_name IN ('watermark_upgrade_auto', 'watermark_upgrade_tx')
 2	2
 
 # A missing snapshot inside the delta range invalidates manifest-based join pruning (#359).
-# The view is physically published: a snapshot publication would pin the watermark expired below.
 statement ok
 ATTACH '{TEST_DIR}/snapshot_gap.ducklake' AS expiry (TYPE ducklake, DATA_PATH '{TEST_DIR}/snapshot_gap_files');
 CREATE TABLE expiry.fact (id INT, k INT);
@@ -1288,9 +1276,7 @@ CREATE TABLE expiry.dim (k INT, name VARCHAR);
 INSERT INTO expiry.fact SELECT i, i % 3 FROM range(9) r(i);
 INSERT INTO expiry.dim VALUES (0, 'a'), (1, 'b'), (2, 'c');
 CREATE VIEW snapshot_gap_expected AS SELECT f.id, d.name FROM expiry.fact f JOIN expiry.dim d USING (k);
-SET openivm_snapshot_publication = false;
 CREATE MATERIALIZED VIEW expiry.gap_mv AS SELECT f.id, d.name FROM expiry.fact f JOIN expiry.dim d USING (k);
-RESET openivm_snapshot_publication;
 SET openivm_profile_refresh = true;
 
 query I

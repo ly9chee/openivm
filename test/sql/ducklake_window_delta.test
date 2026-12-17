@@ -123,16 +123,9 @@ CREATE TABLE dl.scope_market(symbol VARCHAR, d INT, price INT);
 statement ok
 INSERT INTO dl.scope_market VALUES ('A',1,10),('A',1,10),('A',2,20),('B',1,30),(NULL,NULL,40),(NULL,2,50);
 
-# Publication scope is part of the physical publication protocol.
-statement ok
-SET openivm_snapshot_publication = false;
-
 statement ok
 CREATE MATERIALIZED VIEW dl.scope_window AS
 SELECT *, max(price) OVER (PARTITION BY symbol ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_max FROM dl.scope_market;
-
-statement ok
-RESET openivm_snapshot_publication;
 
 statement ok
 CREATE VIEW dl.scope_expected AS

@@ -225,12 +225,9 @@ Insertions get multiplicity `+1`; deletions get multiplicity `-1`. This produces
 the same delta format as standard delta tables but without maintaining a separate copy.
 
 The last-refreshed snapshot ID is stored in `openivm_delta_tables` and updated
-after each refresh. CREATE stores the snapshot its initial load read: the load,
-auxiliary state included, reads the sources in one transaction, so a write another
-client commits after it is pending for the first refresh. The next refresh reads
-changes between the stored snapshot and the current one. If the stored snapshot or
-a later snapshot in that range has expired, OpenIVM recomputes the view once and
-resumes incremental maintenance from the new checkpoint.
+after each refresh. The next refresh reads changes between the stored snapshot and the
+current one. If the stored snapshot or a later snapshot in that range has expired,
+OpenIVM recomputes the view once and resumes incremental maintenance from the new checkpoint.
 
 ### N-term telescoping join rule
 
@@ -290,112 +287,40 @@ DuckLake-backed views support the following operator families. The refresh strat
 - CTEs and decorrelated subqueries
 - Chained/cascading materialized views
 
-## Snapshot publication
+## Snapshot publication (experimental)
 
 ```sql
+SET openivm_snapshot_publication = true;
 CREATE MATERIALIZED VIEW dl.main.sales AS
 SELECT customer_id, SUM(amount) AS total FROM dl.main.orders GROUP BY customer_id;
 PRAGMA refresh('sales');
 ```
 
-A new unordered DuckLake MV without a publication HAVING filter publishes a view
-pinned to its committed maintenance snapshot instead of writing a second complete
-table. Creation writes the result once, and each refresh moves the pin in its own
-commit after the maintenance commit, so readers see the previous or the new
-contents, never a partial refresh. This retains duplicate and NULL semantics,
-hides maintenance columns, and uses the maintenance table's DuckLake change feed
-for chained consumers. A child's stored query resolves the parent's current
-publication, rather than retaining its first snapshot. While a parent's refresh
-is interrupted, for example after its maintenance commit and before it moved its
-pin, its children skip their refreshes with a warning and run none of their
-refresh hooks; the parent's next refresh recovers, and the children then catch
-up. This holds for children in any catalog, in autocommit and inside a caller's
-transaction. `CREATE MATERIALIZED VIEW` over such a parent fails until the parent
-has been refreshed.
+New unordered DuckLake MVs without a publication HAVING filter can expose a view
+pinned to committed maintenance instead of writing a second complete table. This
+retains duplicate and NULL semantics, hides maintenance columns, and uses the
+maintenance table's DuckLake change feed for chained consumers. A child's stored
+query resolves the parent's current publication, rather than retaining its first
+snapshot. Turning the setting off affects future creation, not existing MVs.
 
-`CALL ducklake_expire_snapshots(...)`, including the call `CHECKPOINT` makes with
-`expire_older_than`, keeps every snapshot a materialized view is pinned to: OpenIVM
-replaces the call's arguments with DuckLake's own selection minus the pinned
-snapshots, so expiry removes everything else it would have removed. The snapshot a
-refresh has chosen for its next pin is kept too, before the view moves to it. File cleanup
-and compaction keep the files a retained snapshot reads. A refresh that publishes
-moves the pin forward, so a retained snapshot is released by the next refresh that
-republishes the view, and the expiry after it. A refresh that finds no source
-changes, for example after writes only to other tables of the lake, advances the
-view's watermarks without moving its pin, and the pinned snapshot is kept until
-a later refresh republishes. Arguments that bind to constants, such as
-`getvariable('expire_catalog')` or `now() - INTERVAL 1 DAY`, are evaluated
-for the rewrite. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
-`ducklake_expire_snapshots` or a call with parameters (`$1`, `$name`), is refused
-if it would remove a pinned snapshot; a dry run of such a call lists DuckLake's
-own selection, pinned snapshots included. OpenIVM reads the pins from the attachment's
-catalog, also for a lake attached `HIDDEN`; another connection cannot detach the
-lake while the call runs (see [DETACH while a refresh runs](#detach-while-a-refresh-runs)). A dry run (`dry_run => true`) lists the snapshots the
-call would expire and holds back no refresh. A reader's open transaction keeps the
-result it started with across expiry. As with plain DuckLake tables, file cleanup can delete
-files that only such a transaction still reads, so keep `delete_older_than`
-longer than reader transactions. Another process attached
-to the same catalog is not coordinated with: run expiry where the refreshes run.
+This first implementation requires retaining snapshot history: do not expire
+snapshots referenced by these views. DuckLake does not protect view references
+from explicit snapshot expiration. With OpenIVM loaded, expiration and old-file
+cleanup calls warn when the catalog contains snapshot-published MVs. The warning
+is conservative, names the dependent MVs, and does not block deletion; dry runs
+and ordinary row DELETEs do not warn. HAVING and ordered/limited publication retain
+the physical-table path. CREATE OR REPLACE of a snapshot-published MV is explicitly
+unsupported; use DROP VIEW and CREATE. Snapshot advancement is performed by the
+native refresh executor; exported refresh SQL alone does not perform publication.
+The option defaults to false and does not enable snapshot publication in Spark.
 
-HAVING and ordered/limited publication keep the physical-table path. CREATE OR
-REPLACE keeps the mode of the view it replaces, and creates a new view in the
-mode `openivm_snapshot_publication` selects; it is not supported for a
-snapshot-published view with dependent views, or to give one a HAVING or
-ORDER BY/LIMIT publication (use DROP and CREATE). A replacement swaps the
-view's tables and publication before it commits the new metadata in one
-transaction. If it stops in between, the view keeps its previous definition and is
-marked, and the next refresh recomputes it; run the CREATE OR REPLACE again.
-Because that recomputation writes the previous definition into the swapped data
-table, CREATE OR REPLACE of any DuckLake materialized view (snapshot-published or
-not) must keep the columns OpenIVM stores for it: the same names, order and
-types, OpenIVM's hidden columns included. A replacement that adds, removes,
-renames or retypes a column fails with `Cannot CREATE OR REPLACE MATERIALIZED
-VIEW <name>: the new query changes the columns OpenIVM stores for the view` before
-anything is swapped, and the existing view is unchanged. Run `DROP MATERIALIZED
-VIEW` and `CREATE` instead. A query with other aggregates can change the hidden
-columns even when the visible ones stay the same.
-Snapshot-published views keep their refresh strategy instead of being
-reclassified. Snapshot advancement is
-performed by the native refresh executor; exported refresh SQL alone does not
-perform publication, and Spark does not use snapshot publication.
-
-`SET openivm_snapshot_publication = false` before CREATE keeps the physical copy,
-for example for a parent that will be replaced in place while it has dependent
-views. The setting affects future creation, not existing MVs.
-
-## DETACH while a refresh runs
-
-A refresh, `CREATE MATERIALIZED VIEW` and `CREATE OR REPLACE`, and an intercepted
-`ducklake_expire_snapshots` read and write their catalogs by name, in several
-transactions and on several connections. While one runs, `DETACH` of a database it
-uses (the view's catalog, every source's catalog and the metadata catalog) is
-refused, from any connection:
-
-```
-Catalog Error: Cannot DETACH 'dl': OpenIVM is using it to refresh materialized view 'dl.sales'. Retry after that has finished.
-```
-
-`ATTACH` (also `ATTACH IF NOT EXISTS` and `ATTACH OR REPLACE`) under such a name and
-`ALTER DATABASE ... SET ALIAS` of such a database or to such a name are refused the
-same way, also under `EXPLAIN ANALYZE`. `ATTACH` is refused even while the name holds
-a database: that database can be another connection's uncommitted `ATTACH`, whose
-rollback would leave the name free for this one. The check runs when the statement
-executes, so a prepared statement is checked each time it runs and a plan that is
-only extracted holds nothing.
-
-A refresh holds its attachments until it ends, cascade, pipeline nodes and hooks
-included, whether it succeeds or fails: those of every node from its start. A refresh
-inside `BEGIN ... COMMIT`, a CREATE and an expiry hold theirs until their statement
-ends; a refresh pragma that is only prepared holds nothing. Neither side waits: retry the `DETACH` once
-the refresh has finished. A refresh or CREATE that starts while a `DETACH`,
-`ATTACH OR REPLACE` or rename of one of its catalogs runs fails with an error naming
-the catalog; retry it afterwards. The cleanup a refresh or `CREATE OR REPLACE`
-inside `BEGIN ... COMMIT` defers to `COMMIT` (deleting change rows every view has
-read, dropping change tables no view reads) is skipped for a catalog that holds
-another database by then, and holds the catalogs it runs in until it has finished. The refresh
-daemon's background refreshes count too, so a `DETACH` can be refused while the
-daemon refreshes a view of that lake. Only these statements are checked: an
-extension that detaches or renames a database through DuckDB's C++ API is not.
+Users who opt in must also serialize snapshot expiry, `DETACH`/`ATTACH` of the
+lake, and refreshes or creation of these views; OpenIVM does not coordinate them.
+While a parent's refresh is interrupted, for example after its maintenance commit
+and before it moved its pin, refreshing a child and creating a view over the
+parent fail with `Refresh '<parent>' first`. Refresh the parent, then the
+children; a refusal after a child's `before` hook has run leaves that hook's
+effects, as any failed refresh does.
 
 ## Limitations
 

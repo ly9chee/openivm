@@ -25,8 +25,6 @@
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "core/parser.hpp"
-#include "core/attachment_uses.hpp"
-#include "core/published_view.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
 #include "rules/incremental_rewrite_rule.hpp"
@@ -123,26 +121,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
 	     "before_data_commit, after_data_commit), plan preparation failure (refresh_cache_prepare_error), a failing "
 	     "data statement (data_statement_error), a lease takeover "
-	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark, or "
-	     "source_lease_lost_before_hook, which also commits openivm_test_concurrent_sql) or a concurrent commit "
-	     "(concurrent_commit_before_pin before a refresh pins its DuckLake sources, concurrent_commit_before_data, "
-	     "concurrent_commit_after_data, concurrent_commit_before_publication between choosing a publication snapshot "
-	     "and committing the view pinned to it, concurrent_commit_after_expiry_selection between the snapshots "
-	     "ducklake_expire_snapshots selects and the publications it keeps, "
-	     "concurrent_commit_then_data_error after the interruption marker, "
-	     "followed by a failing data statement, concurrent_commit_before_create between planning and running a "
-	     "CREATE MATERIALIZED VIEW program, or concurrent_commit_before_create_watermarks after a staged CREATE "
-	     "MATERIALIZED VIEW program loaded and published the view and before it records its source watermarks; "
-	     "create_interrupted_before_watermarks fails the program at that point, and "
-	     "create_interrupted_before_metadata_commit fails it before it commits a DuckLake view's metadata)",
+	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
+	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
+	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
+	     "planning and running a CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
 	     "refresh attempt",
-	     LogicalType::VARCHAR, Value("")},
-	    {openivm::TEST_CONCURRENT_SQL_ERROR_SETTING,
-	     "testing only: openivm_test_concurrent_sql must fail with an error containing this text, which the fail "
-	     "point then ignores",
 	     LogicalType::VARCHAR, Value("")},
 	    // Native refresh can optimize the finished incremental plan against the current deltas because the
 	    // generated SQL is executed immediately. The reusable base-view template always stays data-independent.
@@ -201,11 +187,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_profile_retention_days",
 	     "delete refresh profile rows older than this many days when profiling is written", LogicalType::BIGINT,
 	     Value::BIGINT(31)},
-	    {"openivm_snapshot_publication",
-	     "publish new unordered DuckLake materialized views as a view pinned to their committed maintenance "
-	     "snapshot instead of a second physical copy; false keeps the copy, which CREATE OR REPLACE of a view "
-	     "with dependent views requires",
-	     LogicalType::BOOLEAN, on},
+	    {"openivm_snapshot_publication", "publish unordered DuckLake materialized views through retained snapshots",
+	     LogicalType::BOOLEAN, off},
 	    {"openivm_shared_native_publication",
 	     "publish new unordered native projection materialized views from their maintenance table instead of a "
 	     "second physical copy; false keeps the copy",
@@ -357,14 +340,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 		refresh_collation.supports_global = false;
 		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
 	}
-	{
-		ExtensionOption refresh_attachments("internal: a transactional refresh program starts to use the databases it "
-		                                    "was compiled against",
-		                                    LogicalType::UBIGINT, RefreshAttachmentsSetting, Value(), SetScope::SESSION,
-		                                    /*is_debug_p=*/true, /*is_deprecated_p=*/false);
-		refresh_attachments.supports_global = false;
-		db_config.AddExtensionOption(Identifier(REFRESH_ATTACHMENTS_SETTING), std::move(refresh_attachments));
-	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {
@@ -403,14 +378,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension mv_lifecycle;
 	mv_lifecycle.post_bind_function = BindMaterializedViewLifecycle;
 	PlannerExtension::Register(db_config, std::move(mv_lifecycle));
-	PlannerExtension snapshot_retention;
-	snapshot_retention.pre_bind_function = RetainPublicationSnapshotsBeforeExpiry;
-	snapshot_retention.post_bind_function = VerifyExpiryRetainsPublications;
-	PlannerExtension::Register(db_config, std::move(snapshot_retention));
-	// DETACH of an attachment a refresh, CREATE or expiry uses is refused (see AttachmentUseRegistry).
-	PlannerExtension attachment_guard;
-	attachment_guard.post_bind_function = QueryAttachmentUses::GuardDetach;
-	PlannerExtension::Register(db_config, std::move(attachment_guard));
 	OptimizerExtension::Register(db_config, IncrementalRewriteRule());
 	OptimizerExtension::Register(db_config, RefreshInsertRule());
 

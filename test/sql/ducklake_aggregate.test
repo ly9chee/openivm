@@ -23,17 +23,10 @@ ATTACH '__TEST_DIR__/ducklake_aggregate.db' AS dl (TYPE ducklake);
 
 # A standalone scalar aggregate updates the backing row and replaces its
 # published row in one lake snapshot, so readers never see an empty result.
-# This is the physical publication; a snapshot publication moves its pin in the next snapshot.
-statement ok
-SET openivm_snapshot_publication = false;
-
 statement ok
 CREATE TABLE dl.atomic_source(id INT, amount INT);
 INSERT INTO dl.atomic_source VALUES (1, 10), (2, 20), (3, NULL);
 CREATE MATERIALIZED VIEW dl.atomic_total AS SELECT SUM(amount) AS total FROM dl.atomic_source;
-
-statement ok
-RESET openivm_snapshot_publication;
 
 query I
 SELECT type FROM openivm_views WHERE view_sql_name = 'atomic_total';
@@ -156,12 +149,11 @@ SELECT current_setting('preserve_insertion_order')::INT;
 ----
 1
 
-# The staged UPDATE/INSERT commits as one DuckLake snapshot; the snapshot publication moves its pin
-# in the next one.
+# The staged UPDATE/INSERT commits as one DuckLake snapshot.
 query I
 SELECT id - (SELECT id FROM rowid_refresh_before) FROM dl.current_snapshot();
 ----
-2
+1
 
 statement ok
 DROP TABLE rowid_refresh_before;

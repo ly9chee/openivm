@@ -15,8 +15,6 @@
 
 namespace duckdb {
 
-class AttachmentUse;
-
 class AttachedDatabase;
 class Catalog;
 
@@ -192,9 +190,7 @@ public:
 	                                 bool hook_may_write);
 	vector<unique_ptr<SourceAdmissionGuard>> TakeSourcePublicationLocks();
 	void RestoreSourcePublicationLocks(vector<unique_ptr<SourceAdmissionGuard>> locks);
-	// Statements that run after the transaction commits, on the databases `uses` holds now: they are skipped if one
-	// of those names holds another database by then, and the names are held while they run.
-	void DeferDeltaCleanup(vector<string> statements, const AttachmentUse &uses);
+	void DeferDeltaCleanup(vector<string> statements);
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context, bool disable_row_group_pruner = false);
@@ -202,18 +198,11 @@ public:
 	idx_t AddCollationSwitch(string collation, Value search_path = Value(), Value time_zone = Value());
 	//! False when `id` is unknown or already switched back.
 	bool ToggleCollation(idx_t id);
-	// `attachment` is the database the operation holds under the source's catalog; invalid if it holds none, and then
-	// the change table is not dropped.
-	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source, optional_idx attachment);
+	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
-	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source, optional_idx attachment);
+	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);
 	vector<RefreshMetadata::DeltaSource> TakeSourceDeltaAllocations();
-	// The database each catalog of deferred cleanup held when the cleanup was deferred; invalid when it held none, or
-	// another one for another deferral. Cleanup by name runs only where the name still holds it.
-	using CleanupAttachments = case_insensitive_map_t<optional_idx>;
-	CleanupAttachments GetCleanupAttachments();
-	void CleanupSourceDeltaAllocations(const vector<RefreshMetadata::DeltaSource> &sources,
-	                                   const CleanupAttachments &attachments);
+	void CleanupSourceDeltaAllocations(const vector<RefreshMetadata::DeltaSource> &sources);
 	void RecordSourceDeltaDrop(const string &catalog, const string &schema, const string &table);
 	bool HasDroppedSourceDelta(const string &catalog, const string &schema, const string &table);
 	optional_ptr<TableCatalogEntry> FindDeferredSourceDelta(const string &catalog, const string &schema,
@@ -237,10 +226,8 @@ public:
 	                                          RebindQueryInfo current_rebind) override;
 
 private:
-	void RecordCleanupAttachment(const string &catalog, optional_idx attachment);
 	void CleanupUnusedSourceDeltas(ClientContext &context, const vector<RefreshMetadata::DeltaSource> &sources,
-	                               vector<string> cleanup, const vector<string> &cleanup_catalogs,
-	                               const CleanupAttachments &attachments);
+	                               vector<string> cleanup);
 	void Release();
 	void RestorePendingCollation();
 	string SourceDeltaCacheKey(const string &catalog, const string &schema, const string &table);
@@ -259,10 +246,6 @@ private:
 	ClientContext &owner;
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
-	// The catalogs deferred_delta_cleanup depends on, and the database each catalog of any deferred cleanup held. The
-	// cleanup names its tables: it is skipped for a name that holds another database by the time it runs.
-	vector<string> deferred_cleanup_catalogs;
-	CleanupAttachments cleanup_attachments;
 	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
 	struct CollationSwitch {
 		idx_t id;

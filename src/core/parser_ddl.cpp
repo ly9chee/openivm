@@ -1,6 +1,5 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/parser_ddl.hpp"
-#include "core/attachment_uses.hpp"
 #include "core/client_stack.hpp"
 #include "core/mv_profiler.hpp"
 
@@ -381,17 +380,15 @@ class StagedSourceDeltaCleanup {
 public:
 	explicit StagedSourceDeltaCleanup(ClientContext &context)
 	    : owner(TransactionalMVLockState::Get(context)), allocations(owner.TakeSourceDeltaAllocations()),
-	      attachments(owner.GetCleanupAttachments()), publication_locks(owner.TakeSourcePublicationLocks()) {
+	      publication_locks(owner.TakeSourcePublicationLocks()) {
 	}
 	~StagedSourceDeltaCleanup() {
-		owner.CleanupSourceDeltaAllocations(allocations, attachments);
+		owner.CleanupSourceDeltaAllocations(allocations);
 	}
 
 private:
 	TransactionalMVLockState &owner;
 	vector<RefreshMetadata::DeltaSource> allocations;
-	// Taken with the allocations: suspending the caller's transaction forgets the state's copy.
-	TransactionalMVLockState::CleanupAttachments attachments;
 	// Staged execution suspends the planning transaction. Keep source exclusion
 	// until its helper publishes ownership or reclaims the unowned allocations.
 	vector<unique_ptr<SourceAdmissionGuard>> publication_locks;
@@ -438,23 +435,12 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 		throw CatalogException("Failed to configure OpenIVM DDL connection: " + depth_result->GetError());
 	}
 	vector<string> cleanup_ddl;
-	// The program may commit a publication view after later statements: expiry keeps its snapshot until the
-	// program has ended.
-	PublicationPinReservation publication_pins;
 	// The program to archive, as compiled, and the SQL each executor operation ran.
 	vector<string> archive_statements;
 	unordered_map<string, string> executed_operations;
-	// The attachments CREATE planning used (see QueryAttachmentUses); DETACH of them is refused meanwhile.
-	auto attachment_uses = QueryAttachmentUses::TryGet(context);
 	auto run_cleanup = [&]() {
 		if (!conn->context->transaction.IsAutoCommit()) {
 			conn->Rollback();
-		}
-		// Cleanup drops by name: never in a database attached under a name since planning.
-		if (attachment_uses && !attachment_uses->Unchanged()) {
-			Printer::Print("OpenIVM retained staged objects because a catalog of the materialized view was detached or "
-			               "attached again");
-			return;
 		}
 		for (const auto &cleanup : cleanup_ddl) {
 			if (lifecycle_leases && !lifecycle_leases->CanCleanup()) {
@@ -553,20 +539,6 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			profiler.SetProfileTable(q.substr(strlen(OPENIVM_DDL_PROFILE_TABLE_PREFIX)));
 			continue;
 		}
-		if (StringUtil::StartsWith(q, OPENIVM_DDL_TEST_POINT_PREFIX)) {
-			flush_pending();
-			auto point = q.substr(strlen(OPENIVM_DDL_TEST_POINT_PREFIX));
-			try {
-				if (StringUtil::StartsWith(point, "concurrent_commit_")) {
-					MetadataLocator::ConcurrentCommit(context, point);
-				} else {
-					MetadataLocator::FailPoint(context, point);
-				}
-			} catch (std::exception &ex) {
-				fail_ddl(ex.what());
-			}
-			continue;
-		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_COLLATION_PREFIX)) {
 			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
 			program_collation.reset();
@@ -584,10 +556,7 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 				fail_ddl("malformed snapshot-publication payload");
 			}
 			try {
-				// On the attachment planning used, which committed the maintenance table.
-				auto publication_sql = BuildSnapshotPublicationSQL(
-				    *conn, fields[0], fields[1], fields[2], fields[3], publication_pins,
-				    attachment_uses ? attachment_uses->Attachment(fields[0]) : optional_idx());
+				auto publication_sql = BuildSnapshotPublicationSQL(*conn, fields[0], fields[1], fields[2], fields[3]);
 				executed_operations[q] = publication_sql;
 				pending_ddl.push_back(std::move(publication_sql));
 			} catch (std::exception &ex) {

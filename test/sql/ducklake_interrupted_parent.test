@@ -1,5 +1,5 @@
 # name: test/sql/ducklake_interrupted_parent.test
-# description: Views over a snapshot-published DuckLake view wait, with their hooks, while that view has an interrupted refresh
+# description: Views over a snapshot-published DuckLake view refuse to refresh or be created while that view has an interrupted refresh
 # group: [sql]
 
 require openivm
@@ -13,13 +13,16 @@ statement ok
 LOAD ducklake;
 
 statement ok
-ATTACH '__TEST_DIR__/interrupted_parent_lake.db' AS dl (TYPE ducklake);
+ATTACH '{TEST_DIR}/interrupted_parent_lake.db' AS dl (TYPE ducklake);
 
 statement ok
-ATTACH '__TEST_DIR__/interrupted_parent_side.db' AS side;
+ATTACH '{TEST_DIR}/interrupted_parent_side.db' AS side;
 
 statement ok
 SET openivm_cascade_refresh = 'off';
+
+statement ok
+SET openivm_snapshot_publication = true;
 
 statement ok
 CREATE TABLE dl.sales (id INTEGER, region VARCHAR, amount INTEGER);
@@ -27,13 +30,12 @@ CREATE TABLE dl.sales (id INTEGER, region VARCHAR, amount INTEGER);
 statement ok
 INSERT INTO dl.sales SELECT i, ['east', 'west', 'south', 'north'][i % 4 + 1], i FROM range(80) t(i);
 
-# The parent registers in the frontend database, like every DuckLake view with default metadata placement.
 statement ok
 CREATE MATERIALIZED VIEW dl.region_totals AS
 SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.sales GROUP BY region;
 
-# Three children: in the lake (same registry), in an attached native database (its own registry), and in
-# the frontend database (refreshed by a caller-transaction program).
+# Children in the lake (same registry), in an attached native database (its own registry), and in the
+# frontend database (refreshed by a caller-transaction program).
 statement ok
 CREATE MATERIALIZED VIEW dl.big_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 
@@ -43,32 +45,7 @@ CREATE MATERIALIZED VIEW side.main.side_regions AS SELECT region, total, cnt FRO
 statement ok
 CREATE MATERIALIZED VIEW local_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 
-query I
-SELECT count(*) FROM side.main.openivm_views WHERE view_sql_name = 'side_regions';
-----
-1
-
-query I
-SELECT count(*) FROM openivm_views WHERE view_sql_name = 'side_regions';
-----
-0
-
-statement ok
-CREATE TABLE hook_log (msg VARCHAR);
-
-statement ok
-INSERT INTO openivm_refresh_hooks
-SELECT view_name, 'INSERT INTO hook_log VALUES (''before big_regions'')', 'before'
-FROM openivm_views WHERE view_sql_name = 'big_regions';
-
-# ==========================================
-# The parent stops after its maintenance commit, before it moves its pin: the publication keeps the old
-# rows while the maintenance table history already holds the new ones.
-# ==========================================
-
-statement ok
-CREATE TABLE published_before AS SELECT * FROM dl.region_totals;
-
+# The parent stops after its maintenance commit, before it moves its pin.
 statement ok
 INSERT INTO dl.sales VALUES (1000, 'east', 1000), (1001, 'west', 7), (1002, 'centre', 500);
 
@@ -76,9 +53,6 @@ statement ok
 DELETE FROM dl.sales WHERE id % 9 = 0;
 
 statement ok
-UPDATE dl.sales SET amount = amount + 3 WHERE region = 'south';
-
-statement ok
 SET openivm_test_fail_point = 'after_data_commit';
 
 statement error
@@ -94,89 +68,36 @@ SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_tota
 ----
 true
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT * FROM published_before)
-UNION ALL (SELECT * FROM published_before EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-# Each child's refresh is deferred: it keeps the rows of the publication it last read and does not move
-# past the unpublished history.
-statement ok
+# Consuming the unpublished maintenance history would skip changes the parent's recovery does not repeat.
+statement error
 PRAGMA refresh('dl.big_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
 ----
-0
+source materialized view 'main.region_totals' has an interrupted refresh
 
-# A deferred refresh runs no before-hook.
-query I
-SELECT count(*) FROM hook_log;
-----
-0
-
-statement ok
-UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO hook_log VALUES (''after big_regions'')', mode = 'after'
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'big_regions');
-
-statement ok
-PRAGMA refresh('dl.big_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
-----
-0
-
-# Nor an after-hook, and it leaves none pending.
-query II
-SELECT (SELECT count(*) FROM hook_log),
-       (SELECT pending_after_hook IS TRUE FROM openivm_views WHERE view_sql_name = 'big_regions');
-----
-0	false
-
-# The parent's state is read from the parent's registry, not from the child's.
-statement ok
+statement error
 PRAGMA refresh('side.main.side_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
 ----
-0
+source materialized view 'main.region_totals' has an interrupted refresh
 
-statement ok
-BEGIN;
-
-statement ok
+statement error
 PRAGMA refresh('local_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM local_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM local_regions));
 ----
-0
+source materialized view 'main.region_totals' has an interrupted refresh
 
-statement ok
-COMMIT;
-
-# A view created now would load the old publication under a watermark past the unpublished history.
 statement error
 CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 ----
 has an interrupted refresh
 
-# Recovery publishes the parent; every child then catches up exactly once.
+# Recovery publishes the parent, and the children then catch up.
 statement ok
 PRAGMA refresh('dl.region_totals');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)),
+       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
 ----
-0
+0	0
 
 query I
 SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
@@ -186,523 +107,29 @@ false
 statement ok
 PRAGMA refresh('dl.big_regions');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM dl.big_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)),
+       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
 ----
-0
-
-query T
-SELECT msg FROM hook_log;
-----
-after big_regions
+0	0
 
 statement ok
 PRAGMA refresh('side.main.side_regions');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM side.main.side_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)),
+       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
 ----
-0
-
-statement ok
-BEGIN;
+0	0
 
 statement ok
 PRAGMA refresh('local_regions');
 
-query I
-SELECT count(*) FROM ((SELECT * FROM local_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM local_regions));
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM local_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)),
+       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM local_regions));
 ----
-0
-
-statement ok
-COMMIT;
+0	0
 
 statement ok
 CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.late_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.late_regions));
-----
-0
-
-# ==========================================
-# A forced full refresh interrupted with no pending source rows. The automatic retry must not take the
-# empty-delta shortcut: it would leave the marker set and the children waiting forever.
-# ==========================================
-
-statement ok
-SET openivm_refresh_mode = 'full';
-
-statement ok
-SET openivm_test_fail_point = 'after_data_commit';
-
-statement error
-PRAGMA refresh('dl.region_totals');
-----
-'after_data_commit' simulated a process crash
-
-statement ok
-SET openivm_test_fail_point = '';
-
-statement ok
-RESET openivm_refresh_mode;
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
-----
-true
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
-----
-false
-
-# The same with a hook on the interrupted view, whose refresh checks for pending rows before its hook.
-statement ok
-INSERT INTO openivm_refresh_hooks
-SELECT view_name, 'INSERT INTO hook_log VALUES (''before region_totals'')', 'before'
-FROM openivm_views WHERE view_sql_name = 'region_totals';
-
-statement ok
-SET openivm_refresh_mode = 'full';
-
-statement ok
-SET openivm_test_fail_point = 'after_data_commit';
-
-statement error
-PRAGMA refresh('dl.region_totals');
-----
-'after_data_commit' simulated a process crash
-
-statement ok
-SET openivm_test_fail_point = '';
-
-statement ok
-RESET openivm_refresh_mode;
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
-----
-false
-
-statement ok
-DELETE FROM openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'region_totals');
-
-# The children are no longer held back.
-statement ok
-INSERT INTO dl.sales VALUES (2000, 'north', 40), (2001, 'isle', 150);
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-statement ok
-PRAGMA refresh('side.main.side_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
-----
-0
-
-# ==========================================
-# Another client interrupts the parent while a child refresh is starting: it marks the parent and commits
-# its maintenance rows before the child pins the lake. The child reads the marker after its pin and waits.
-# ==========================================
-
-statement ok
-CREATE OR REPLACE TABLE published_before AS SELECT * FROM dl.region_totals;
-
-statement ok
-INSERT INTO dl.sales VALUES (3000, 'east', 1000);
-
-statement ok
-SET VARIABLE parent_maintenance = (
-    SELECT 'dl.main.' || table_name FROM duckdb_tables()
-    WHERE database_name = 'dl' AND starts_with(table_name, 'openivm_data_') AND ends_with(table_name, '726567696f6e5f746f74616c73_'));
-
-statement ok
-SET openivm_test_concurrent_sql = 'UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = ''region_totals''; UPDATE dl.main.openivm_data___openivm_mv_646c_6d61696e_726567696f6e5f746f74616c73_ SET total = total + 1000, cnt = cnt + 1 WHERE region = ''east''';
-
-query I
-SELECT getvariable('parent_maintenance');
-----
-dl.main.openivm_data___openivm_mv_646c_6d61696e_726567696f6e5f746f74616c73_
-
-statement ok
-SET openivm_test_fail_point = 'concurrent_commit_before_pin';
-
-statement ok
-PRAGMA refresh('side.main.side_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
-----
-0
-
-statement ok
-SET openivm_test_fail_point = '';
-
-statement ok
-SET openivm_test_concurrent_sql = '';
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-statement ok
-PRAGMA refresh('side.main.side_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
-----
-0
-
-# ==========================================
-# The same interruption after a child's before-hook has committed. Its refresh is then not a successful skip:
-# it fails, keeps the rows it last read, and runs the hook again once the parent has recovered.
-# ==========================================
-
-statement ok
-INSERT INTO dl.sales VALUES (3500, 'west', 1000);
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-statement ok
-CREATE TABLE big_before AS SELECT * FROM dl.big_regions;
-
-statement ok
-DELETE FROM hook_log;
-
-statement ok
-UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO hook_log VALUES (''before big_regions'')', mode = 'before'
-WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'big_regions');
-
-statement ok
-SET openivm_test_concurrent_sql = 'UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = ''region_totals''; UPDATE dl.main.openivm_data___openivm_mv_646c_6d61696e_726567696f6e5f746f74616c73_ SET total = total + 1000, cnt = cnt + 1 WHERE region = ''east''';
-
-statement ok
-SET openivm_test_fail_point = 'concurrent_commit_before_pin';
-
-statement error
-PRAGMA refresh('dl.big_regions');
-----
-was deferred after its before-hook committed
-
-statement ok
-SET openivm_test_fail_point = '';
-
-statement ok
-SET openivm_test_concurrent_sql = '';
-
-query I
-SELECT count(*) FROM hook_log;
-----
-1
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT * FROM big_before)
-UNION ALL (SELECT * FROM big_before EXCEPT ALL SELECT * FROM dl.big_regions));
-----
-0
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-statement ok
-PRAGMA refresh('dl.big_regions');
-
-query I
-SELECT count(*) FROM hook_log;
-----
-2
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
-----
-0
-
-statement ok
-DELETE FROM openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'big_regions');
-
-# ==========================================
-# A transaction keeps the snapshot of the lake it first read. One that started while the parent was
-# interrupted still reads the old publication next to the unpublished history after the parent has
-# recovered on another connection and the registry no longer marks it. A refresh or CREATE that runs in
-# such a transaction waits for a new one. A transaction that started before the interrupted refresh reads
-# a publication that matches its history, and goes ahead.
-# ==========================================
-
-statement ok
-CREATE OR REPLACE TABLE published_before AS SELECT * FROM dl.region_totals;
-
-statement ok
-CREATE TABLE local_before AS SELECT * FROM local_regions;
-
-statement ok early_reader
-SET openivm_cascade_refresh = 'off';
-
-statement ok early_reader
-BEGIN;
-
-query I early_reader
-SELECT count(*) > 0 FROM dl.region_totals;
-----
-true
-
-statement ok
-INSERT INTO dl.sales VALUES (4000, 'east', 1000), (4001, 'reef', 900);
-
-statement ok
-SET openivm_test_fail_point = 'after_data_commit';
-
-statement error
-PRAGMA refresh('dl.region_totals');
-----
-'after_data_commit' simulated a process crash
-
-statement ok
-SET openivm_test_fail_point = '';
-
-statement ok stale_reader
-SET openivm_cascade_refresh = 'off';
-
-statement ok stale_reader
-SET openivm_refresh_mode = 'full';
-
-statement ok stale_reader
-BEGIN;
-
-query I stale_reader
-SELECT count(*) > 0 FROM dl.region_totals;
-----
-true
-
-statement ok stale_creator
-BEGIN;
-
-query I stale_creator
-SELECT count(*) > 0 FROM dl.region_totals;
-----
-true
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
-----
-false
-
-# Recomputing from the old publication would checkpoint past the history the recovery does not repeat.
-statement ok stale_reader
-PRAGMA refresh('local_regions');
-
-query I stale_reader
-SELECT count(*) FROM ((SELECT * FROM local_regions EXCEPT ALL SELECT * FROM local_before)
-UNION ALL (SELECT * FROM local_before EXCEPT ALL SELECT * FROM local_regions));
-----
-0
-
-statement ok stale_reader
-COMMIT;
-
-statement error stale_creator
-CREATE MATERIALIZED VIEW stale_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
-----
-this transaction started before its source materialized view
-
-statement ok stale_creator
-ROLLBACK;
-
-statement ok early_reader
-PRAGMA refresh('local_regions');
-
-query I early_reader
-SELECT count(*) FROM ((SELECT * FROM local_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM local_regions));
-----
-0
-
-statement ok early_reader
-CREATE MATERIALIZED VIEW early_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
-
-statement ok early_reader
-COMMIT;
-
-query I
-SELECT count(*) FROM ((SELECT * FROM early_regions EXCEPT ALL SELECT * FROM published_before WHERE total > 100)
-UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * FROM early_regions));
-----
-0
-
-statement ok
-PRAGMA refresh('local_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM local_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM local_regions));
-----
-0
-
-statement ok
-PRAGMA refresh('early_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM early_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM early_regions));
-----
-0
-
-# ==========================================
-# A persistent macro named like a system function does not hide the parent's interruption from a child:
-# the child's refresh reads the view's metadata with the system function, and fails rather than going ahead
-# when that read fails.
-# ==========================================
-
-statement ok
-CREATE MACRO main."list"(x) AS x;
-
-statement ok
-CREATE OR REPLACE TABLE published_before AS SELECT * FROM dl.region_totals;
-
-statement ok
-CREATE OR REPLACE TABLE big_before AS SELECT * FROM dl.big_regions;
-
-statement ok
-CREATE TABLE side_before AS SELECT * FROM side.main.side_regions;
-
-statement ok
-DELETE FROM hook_log;
-
-statement ok
-INSERT INTO openivm_refresh_hooks
-SELECT view_name, 'INSERT INTO hook_log VALUES (''before big_regions'')', 'before'
-FROM openivm_views WHERE view_sql_name = 'big_regions';
-
-statement ok
-INSERT INTO dl.sales VALUES (5000, 'east', 1000), (5001, 'atoll', 700);
-
-statement ok
-SET openivm_test_fail_point = 'after_data_commit';
-
-statement error
-PRAGMA refresh('dl.region_totals');
-----
-'after_data_commit' simulated a process crash
-
-statement ok
-SET openivm_test_fail_point = '';
-
-statement ok
-PRAGMA refresh('dl.big_regions');
-
-query I
-SELECT count(*) FROM hook_log;
-----
-0
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT * FROM big_before)
-UNION ALL (SELECT * FROM big_before EXCEPT ALL SELECT * FROM dl.big_regions));
-----
-0
-
-statement ok
-PRAGMA refresh('side.main.side_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT * FROM side_before)
-UNION ALL (SELECT * FROM side_before EXCEPT ALL SELECT * FROM side.main.side_regions));
-----
-0
-
-statement ok
-PRAGMA refresh('dl.region_totals');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
-----
-0
-
-statement ok
-PRAGMA refresh('dl.big_regions');
-
-query I
-SELECT count(*) FROM hook_log;
-----
-1
-
-query I
-SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
-----
-0
-
-statement ok
-PRAGMA refresh('side.main.side_regions');
-
-query I
-SELECT count(*) FROM ((SELECT * FROM side.main.side_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
-UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
-----
-0
-
-statement ok
-DROP MACRO main."list";

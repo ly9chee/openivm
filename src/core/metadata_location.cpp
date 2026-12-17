@@ -357,22 +357,7 @@ void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &poi
 	}
 	Connection writer(*context.db.get());
 	TransactionalMVLockState::ShareMutationOwner(context, *writer.context);
-	Value expected_error;
-	if (!context.TryGetCurrentSetting(Identifier(openivm::TEST_CONCURRENT_SQL_ERROR_SETTING), expected_error) ||
-	    expected_error.IsNull() || expected_error.ToString().empty()) {
-		SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
-		return;
-	}
-	auto result = writer.Query(sql.ToString());
-	if (!result->HasError()) {
-		throw InvalidInputException("openivm_test_concurrent_sql succeeded at '%s', expected an error containing '%s'",
-		                            point, expected_error.ToString());
-	}
-	if (!StringUtil::Contains(result->GetError(), expected_error.ToString())) {
-		throw InvalidInputException("openivm_test_concurrent_sql failed at '%s' with '%s', expected an error "
-		                            "containing '%s'",
-		                            point, result->GetError(), expected_error.ToString());
-	}
+	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
 }
 
 void MetadataLocator::FailPoint(ClientContext &context, const string &point) {

@@ -623,21 +623,12 @@ def ducklake_lease_scenario(binary: Path, dsn: str, root: Path):
                 assert (
                     checker.value(bag_difference(view, "SELECT * FROM lake.main.before_refresh")) == "0"
                 ), f"{point}: a client past its lease deadline committed DuckLake data"
-            # The upstream view publishes a pinned snapshot of its backing table, whose history may hold
-            # changes the pin does not publish. A downstream refresh before the upstream recovery is
-            # therefore skipped with a warning: the downstream view stays exactly at the upstream
-            # publication it last read, and never holds part of the interrupted refresh.
-            skipped = checker.run(f"PRAGMA refresh('{downstream}');\n")
-            assert "skipping refresh of 'main.event_big'" in skipped.stderr, f"{point}: {skipped.stderr}"
+            # The downstream view refreshes before the upstream recovery: it must match the
+            # committed upstream backing table exactly.
+            checker.run(f"PRAGMA refresh('{downstream}');\n")
             assert (
-                checker.value(bag_difference(downstream, "SELECT * FROM lake.main.before_refresh WHERE s > 1000"))
-                == "0"
-            ), f"{point}: the downstream view left the upstream publication it last read"
-            if point in ("lease_lost_before_data", "lease_lost_mid_data"):
-                # No upstream data committed, so that publication is still the visible one.
-                assert (
-                    checker.value(bag_difference(downstream, f"SELECT * FROM {view} WHERE s > 1000")) == "0"
-                ), f"{point}: the downstream view diverged from the committed upstream view"
+                checker.value(bag_difference(downstream, f"SELECT * FROM {view} WHERE s > 1000")) == "0"
+            ), f"{point}: the downstream view diverged from the committed upstream view"
             # The takeover's lease has expired; the next client recovers by recomputing.
             checker.run(f"PRAGMA refresh('{view}');\nPRAGMA refresh('{downstream}');\n")
             assert checker.value(bag_difference(view, base)) == "0", f"{point}: recovery lost or doubled changes"
@@ -646,99 +637,6 @@ def ducklake_lease_scenario(binary: Path, dsn: str, root: Path):
             ), f"{point}: recovery lost or doubled changes in the downstream view"
             assert checker.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
             assert checker.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
-        # Another client interrupts the upstream view while a downstream refresh is starting: it marks the
-        # view and commits maintenance rows, then stops before publishing, all before the downstream refresh
-        # pins the lake. The pin then already holds the unpublished rows, so no later source check would
-        # notice them. The downstream refresh reads the shared marker after its pin and waits.
-        maintenance = client().value(
-            "SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' "
-            f"AND table_name = 'openivm_data___openivm_mv_{'lake'.encode().hex()}_{'main'.encode().hex()}_"
-            f"{'event_totals'.encode().hex()}_';"
-        )
-        interruption = (
-            f"UPDATE control.{schema}.openivm_views SET refresh_in_progress = true "
-            "WHERE view_sql_name = 'event_totals'; "
-            f"UPDATE lake.main.{maintenance} SET s = s + 5000, c = c + 1 WHERE k = 1"
-        )
-        racing = client()
-        racing.run(
-            "INSERT INTO lake.main.events VALUES (9000, 1, 5000);\n"
-            "CREATE OR REPLACE TABLE lake.main.before_refresh AS SELECT * FROM lake.main.event_totals;\n"
-        )
-        skipped = racing.run(
-            f"SET openivm_test_concurrent_sql = {sql_literal(interruption)};\n"
-            "SET openivm_test_fail_point = 'concurrent_commit_before_pin';\n"
-            f"PRAGMA refresh('{downstream}');\n"
-        )
-        assert "skipping refresh of 'main.event_big'" in skipped.stderr, skipped.stderr
-        assert (
-            racing.value(bag_difference(downstream, "SELECT * FROM lake.main.before_refresh WHERE s > 1000")) == "0"
-        ), "the downstream view consumed rows its upstream view had not published"
-        racing.run(f"PRAGMA refresh('{view}');\nPRAGMA refresh('{downstream}');\n")
-        assert racing.value(bag_difference(view, base)) == "0", "recovery lost or doubled changes"
-        assert (
-            racing.value(bag_difference(downstream, downstream_base)) == "0"
-        ), "the downstream view missed the rows its upstream view published on recovery"
-        assert racing.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
-        # A before-hook commits ahead of its refresh, so that refresh must not be deferred after the hook ran.
-        # A view with one holds the leases of its source views from before the hook until the refresh ends:
-        # no other client can start, or be interrupted in, a source refresh in between.
-        source_leases = (
-            f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases l JOIN control.{schema}.openivm_views v "
-            "USING (view_name) WHERE v.view_sql_name = 'event_totals'"
-        )
-        hooked = client()
-        cascade_off = "SET openivm_cascade_refresh = 'off';\n"
-        hooked.run(
-            "CREATE TABLE lake.main.hook_log (source_leases BIGINT);\n"
-            f"INSERT INTO control.{schema}.openivm_refresh_hooks SELECT view_name, "
-            f"{sql_literal('INSERT INTO lake.main.hook_log ' + source_leases)}, 'before' "
-            f"FROM control.{schema}.openivm_views WHERE view_sql_name = 'event_big';\n"
-            "INSERT INTO lake.main.events VALUES (9100, 1, 7);\n" + cascade_off + f"PRAGMA refresh('{view}');\n"
-        )
-        hooked.run(cascade_off + f"PRAGMA refresh('{downstream}');\n")
-        assert hooked.value("SELECT source_leases FROM lake.main.hook_log;") == "1", "the hook ran without the lease"
-        assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
-        # Another client holds the source view: the refresh waits, and its hook has not run.
-        hooked.run(
-            "INSERT INTO lake.main.events VALUES (9101, 1, 7);\n" + cascade_off + f"PRAGMA refresh('{view}');\n"
-            f"INSERT INTO control.{schema}.openivm_refresh_leases "
-            "SELECT view_name, 'test-source-owner', TIMESTAMP '2099-01-01' "
-            f"FROM control.{schema}.openivm_views WHERE view_sql_name = 'event_totals';\n"
-        )
-        skipped = hooked.run(cascade_off + f"PRAGMA refresh('{downstream}');\n")
-        assert (
-            "skipping refresh of 'main.event_big' while another OpenIVM client holds" in skipped.stderr
-        ), skipped.stderr
-        assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "1", "a skipped refresh ran its before-hook"
-        hooked.run(
-            f"DELETE FROM control.{schema}.openivm_refresh_leases;\n"
-            + cascade_off
-            + f"PRAGMA refresh('{downstream}');\n"
-        )
-        assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "2"
-        assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
-        assert hooked.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
-        # Each source lease has its own heartbeat. One lost after it was taken lets another client take the source
-        # view and stop after its maintenance commit; the refresh then fails before its hook instead of committing
-        # the hook and deferring.
-        hooked.run("INSERT INTO lake.main.events VALUES (9102, 1, 7);\n" + cascade_off + f"PRAGMA refresh('{view}');\n")
-        hooked.expect_error(
-            f"SET openivm_test_concurrent_sql = {sql_literal(interruption)};\n"
-            "SET openivm_test_fail_point = 'source_lease_lost_before_hook';\n"
-            + cascade_off
-            + f"PRAGMA refresh('{downstream}');\n",
-            "stopped before its before-hook: the refresh lease on its source materialized view",
-        )
-        assert (
-            hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "2"
-        ), "the before-hook ran after a source lease was lost"
-        hooked.run(cascade_off + f"PRAGMA refresh('{view}');\nPRAGMA refresh('{downstream}');\n")
-        assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "3"
-        assert hooked.value(bag_difference(view, base)) == "0", "recovery lost or doubled changes"
-        assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
-        assert hooked.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
-        assert hooked.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
     finally:
         drop_schema(binary, dsn, schema)
 

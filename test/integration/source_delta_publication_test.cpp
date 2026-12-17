@@ -4,7 +4,6 @@
 #include "core/parser.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/parser_ddl.hpp"
-#include "core/attachment_uses.hpp"
 #include "core/published_view.hpp"
 #include "core/refresh_locks.hpp"
 #include "mutation_gate_test_access.hpp"
@@ -12,10 +11,7 @@
 #include "core/sql_utils.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/main/attached_database.hpp"
-#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
-#include "duckdb/planner/logical_operator.hpp"
 #include "rules/column_hider.hpp"
 
 #include <chrono>
@@ -1127,202 +1123,12 @@ static void TestForcedFullRefresh(const string &path) {
 	             "THEN true ELSE error('Forced refresh skipped the after-hook') END;");
 }
 
-// Snapshot ids restart in a lake attached again, so publication pins are kept per attachment. The pins of a
-// detached attachment are dropped once its reservations are released.
-static void TestPublicationPinsOfDetachedCatalogs() {
-	std::cerr << "CASE publication pins of detached attachments are dropped" << std::endl;
-	DuckDB db(nullptr);
-	Connection con(db);
-	auto &instance = *db.instance;
-	auto pins = instance.GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
-	auto attach = [&](const string &name) {
-		Execute(con, "ATTACH ':memory:' AS " + name + ";");
-		return DatabaseManager::Get(instance).GetDatabase(Identifier(name))->oid;
-	};
-	auto require_count = [&](idx_t expected, const string &message) {
-		if (pins->CatalogCount() != expected) {
-			throw InvalidInputException("%s: %llu attachments have publication pins, expected %llu", message,
-			                            pins->CatalogCount(), expected);
-		}
-	};
-	auto held = attach("held");
-	{
-		PublicationPinReservation reservation;
-		if (!reservation.TryReserve(instance, held, 5)) {
-			throw InvalidInputException("Could not reserve a snapshot of a fresh attachment");
-		}
-		Execute(con, "DETACH held;");
-		for (idx_t i = 0; i < 3; i++) {
-			pins->ReservedBeforeExpiry(instance, attach("lake"), {1});
-			Execute(con, "DETACH lake;");
-		}
-		require_count(2, "A detached attachment kept its pins after a later expiry");
-	}
-	pins->ReservedBeforeExpiry(instance, attach("lake"), {1});
-	require_count(1, "A detached attachment kept its pins after its reservation was released");
-}
-
-static idx_t SnapshotCount(Connection &con) {
-	auto result = SqlUtils::QueryOrThrow(con, "SELECT count(*) FROM dl.snapshots()", "Could not count snapshots: %s");
-	return result->Collection().GetValue(0, 0).GetValue<idx_t>();
-}
-
-// A prepared ducklake_expire_snapshots call takes its parameter values from the caller, never from a variable of
-// the same name, and is refused when those values would expire a pinned snapshot.
-static void TestPreparedExpiryParameters(const string &path, const string &repository) {
-	std::cerr << "CASE prepared snapshot expiry uses the caller's parameter values" << std::endl;
-	// The build's DuckLake is unsigned, as the SQL tests' runner accepts it.
-	DBConfig config;
-	config.SetOptionByName(Identifier("allow_unsigned_extensions"), Value::BOOLEAN(true));
-	DuckDB db(nullptr, &config);
-	Connection con(db);
-	// An extension directory of its own, as the SQL tests use: the user's may hold DuckLake from another origin.
-	Execute(con, "SET extension_directory = " + Value(path + "_extensions").ToSQLString() + "; INSTALL ducklake FROM " +
-	                 Value(repository).ToSQLString() + "; LOAD ducklake;");
-	Execute(con, "SET openivm_disable_daemon=true; ATTACH " + Value("ducklake:" + path + ".ducklake").ToSQLString() +
-	                 " AS dl (DATA_PATH " + Value(path + "_files").ToSQLString() + ");");
-	Execute(con, "CREATE TABLE dl.src(k INTEGER, v INTEGER); INSERT INTO dl.src SELECT i % 5, i FROM range(100) t(i);");
-	Execute(con, "CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
-	Execute(con, "CREATE TABLE dl.other(x INTEGER); INSERT INTO dl.other VALUES (1); INSERT INTO dl.other VALUES (2);");
-	auto before = SnapshotCount(con);
-	Execute(con, "SET VARIABLE preview = false;");
-	auto prepared = con.Prepare("CALL ducklake_expire_snapshots('dl', older_than => now(), dry_run => $preview)");
-	if (prepared->HasError()) {
-		throw InvalidInputException("Could not prepare the expiry call: %s", prepared->GetError());
-	}
-	identifier_map_t<BoundParameterData> values;
-	values[Identifier("preview")] = BoundParameterData(Value::BOOLEAN(true));
-	auto dry_run = prepared->Execute(values);
-	if (dry_run->HasError()) {
-		throw InvalidInputException("The prepared dry run failed: %s", dry_run->GetError());
-	}
-	if (SnapshotCount(con) != before) {
-		throw InvalidInputException("A prepared dry run expired snapshots: it read a variable for its parameter");
-	}
-	values[Identifier("preview")] = BoundParameterData(Value::BOOLEAN(false));
-	auto expiry = prepared->Execute(values);
-	if (!expiry->HasError() ||
-	    expiry->GetError().find("which an OpenIVM materialized view publishes") == string::npos) {
-		throw InvalidInputException("A prepared expiry of a pinned snapshot was not refused: %s",
-		                            expiry->HasError() ? expiry->GetError() : string("it succeeded"));
-	}
-	if (SnapshotCount(con) != before) {
-		throw InvalidInputException("A refused prepared expiry removed snapshots");
-	}
-	CheckBag(con, "SELECT * FROM dl.totals", "SELECT k, SUM(v) FROM dl.src GROUP BY k",
-	         "A prepared expiry removed the snapshot a publication reads");
-}
-
-// A name an operation uses can become vacant without a statement, as the rollback of an uncommitted ATTACH detaches
-// it. No ATTACH or rename may give the name to another database while the operation runs.
-static void TestVacantNameInUse() {
-	std::cerr << "CASE a vacant name in use cannot be attached again" << std::endl;
-	DuckDB db(nullptr);
-	Connection con(db);
-	auto &instance = *db.instance;
-	Execute(con, "ATTACH ':memory:' AS used; ATTACH ':memory:' AS spare;");
-	{
-		AttachmentUse use(instance, "test operation");
-		if (!use.Add("used").IsValid()) {
-			throw InvalidInputException("Could not use an attached database");
-		}
-		// While the name holds a database, an ATTACH of it is refused too: that database can be an uncommitted ATTACH,
-		// which a rollback detaches before this ATTACH installs its own.
-		for (auto &sql : {"ATTACH ':memory:' AS used", "ATTACH IF NOT EXISTS ':memory:' AS used"}) {
-			auto result = con.Query(sql);
-			if (!result->HasError() ||
-			    result->GetError().find("Cannot ATTACH 'used': OpenIVM is using it to test operation") ==
-			        string::npos) {
-				throw InvalidInputException("%s of an occupied name in use was not refused: %s", sql,
-				                            result->HasError() ? result->GetError() : string("it succeeded"));
-			}
-		}
-		// As a rollback detaches it: without a statement.
-		con.context->RunFunctionInTransaction([&]() {
-			DatabaseManager::Get(instance).DetachDatabase(*con.context, Identifier("used"),
-			                                              OnEntryNotFound::THROW_EXCEPTION);
-		});
-		for (auto &sql : {"ATTACH ':memory:' AS used", "ALTER DATABASE spare SET ALIAS TO used"}) {
-			auto result = con.Query(sql);
-			if (!result->HasError() ||
-			    result->GetError().find("OpenIVM is using it to test operation") == string::npos) {
-				throw InvalidInputException("%s took a name in use: %s", sql,
-				                            result->HasError() ? result->GetError() : string("it succeeded"));
-			}
-		}
-	}
-	Execute(con, "ATTACH ':memory:' AS used;");
-	// With a TYPE, ATTACH keeps a type prefix of the path in the name it derives: this one would replace
-	// "duckdb:swap", not swap.
-	Execute(con, "ATTACH ':memory:' AS \"duckdb:swap\";");
-	AttachmentUse use(instance, "test operation");
-	if (!use.Add("duckdb:swap").IsValid()) {
-		throw InvalidInputException("Could not use an attached database");
-	}
-	auto replace = con.Query("ATTACH OR REPLACE 'duckdb:swap.db' (TYPE duckdb)");
-	if (!replace->HasError() ||
-	    replace->GetError().find("Cannot ATTACH OR REPLACE 'duckdb:swap': OpenIVM is using it") == string::npos) {
-		throw InvalidInputException("ATTACH OR REPLACE with a TYPE replaced a database in use: %s",
-		                            replace->HasError() ? replace->GetError() : string("it succeeded"));
-	}
-}
-
-// A plan that is only extracted, of a DETACH or of an expiry, leaves no DETACH mark and no attachment use behind:
-// it gets no query end to release them, even when its connection stays in an open transaction.
-static void TestPlanOnlyBindsHoldNothing(const string &path, const string &repository) {
-	std::cerr << "CASE extracted plans hold no attachment" << std::endl;
-	DBConfig config;
-	config.SetOptionByName(Identifier("allow_unsigned_extensions"), Value::BOOLEAN(true));
-	DuckDB db(nullptr, &config);
-	Connection con(db);
-	Connection other(db);
-	Execute(con, "SET extension_directory = " + Value(path + "_extensions").ToSQLString() + "; INSTALL ducklake FROM " +
-	                 Value(repository).ToSQLString() + "; LOAD ducklake;");
-	Execute(con, "SET openivm_disable_daemon=true; ATTACH " + Value("ducklake:" + path + ".ducklake").ToSQLString() +
-	                 " AS dl (DATA_PATH " + Value(path + "_files").ToSQLString() + ");");
-	Execute(con, "CREATE TABLE dl.src(k INTEGER, v INTEGER); INSERT INTO dl.src SELECT i % 5, i FROM range(100) t(i);");
-	Execute(con, "CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
-	// A native view over the lake: in an explicit transaction its refresh is a program in the caller's transaction.
-	Execute(con, "CREATE MATERIALIZED VIEW native_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
-	for (bool explicit_transaction : {false, true}) {
-		if (explicit_transaction) {
-			Execute(con, "BEGIN;");
-		}
-		con.ExtractPlan("DETACH dl");
-		// A refresh on another connection is not refused as if a DETACH of `dl` were running.
-		Execute(other, "INSERT INTO dl.src VALUES (1, 1000); PRAGMA refresh('dl.totals');");
-		con.ExtractPlan("CALL ducklake_expire_snapshots('dl', older_than => now(), dry_run => true)");
-		if (explicit_transaction) {
-			// A prepared refresh pragma expands its program without running it: the program holds nothing. (Its
-			// expansion takes the mutation gate for the transaction, so the other connection writes nothing after it.)
-			auto prepared = con.Prepare("PRAGMA refresh('native_totals')");
-			if (prepared->HasError()) {
-				throw InvalidInputException("Could not prepare a refresh: %s", prepared->GetError());
-			}
-		}
-		// Nor is a rename, which is guarded as DETACH is, refused as if an expiry were using `dl`.
-		Execute(other, "ALTER DATABASE dl SET ALIAS TO dl_renamed; ALTER DATABASE dl_renamed SET ALIAS TO dl;");
-		if (explicit_transaction) {
-			Execute(con, "ROLLBACK;");
-		}
-	}
-	CheckBag(con, "SELECT * FROM dl.totals", "SELECT k, SUM(v) FROM dl.src GROUP BY k",
-	         "A refresh after an extracted plan is not exact");
-}
-
 int main(int argc, char **argv) {
-	if (argc != 2 && argc != 3) {
-		std::cerr << "Usage: source_delta_publication_test <fresh-database-path> [<DuckLake extension repository>]"
-		          << std::endl;
+	if (argc != 2) {
+		std::cerr << "Usage: source_delta_publication_test <fresh-database-path>" << std::endl;
 		return 2;
 	}
 	try {
-		TestPublicationPinsOfDetachedCatalogs();
-		TestVacantNameInUse();
-		if (argc == 3) {
-			TestPreparedExpiryParameters(string(argv[1]) + ".prepared-expiry", argv[2]);
-			TestPlanOnlyBindsHoldNothing(string(argv[1]) + ".plan-only", argv[2]);
-		}
 		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);
 		TestSharedMetadataUpgrade(false, true);
