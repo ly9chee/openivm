@@ -1,0 +1,45 @@
+# name: test/sql/ducklake_snapshot_expiry_timezone.test
+# description: CALL ducklake_expire_snapshots reads a cutoff without a time zone in the caller's TimeZone
+# group: [sql]
+
+require openivm
+
+require parquet
+
+require icu
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository'; LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:__TEST_DIR__/snapshot_expiry_timezone.ducklake' AS dl (DATA_PATH '__TEST_DIR__/snapshot_expiry_timezone_files');
+CREATE TABLE dl.other(x INTEGER);
+INSERT INTO dl.other VALUES (1);
+INSERT INTO dl.other VALUES (2);
+INSERT INTO dl.other VALUES (3);
+
+# The caller is ahead of every zone the database could default to, so its wall clock an hour ago, read in
+# another zone, is a time after these snapshots.
+statement ok
+SET TimeZone='Etc/GMT-14';
+
+statement ok
+CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => (now() - INTERVAL 1 HOUR)::TIMESTAMP);
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) = n FROM snapshots_before;
+----
+true
+
+# An hour from now in the caller's zone is after them in every zone.
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => (now() + INTERVAL 1 HOUR)::TIMESTAMP);
+
+query I
+SELECT count(*) FROM dl.snapshots();
+----
+1
