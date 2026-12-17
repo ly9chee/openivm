@@ -240,9 +240,9 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &context, const DuckLakeSourcePins &pins,
                                                               const string &display_name,
                                                               optional_ptr<Connection> transaction = nullptr) {
-	optional<Connection> own_connection;
+	unique_ptr<Connection> own_connection;
 	if (!transaction) {
-		own_connection.emplace(*context.db.get());
+		own_connection = make_uniq<Connection>(*context.db.get());
 	}
 	auto &con = transaction ? *transaction : *own_connection;
 	RefreshMetadata metadata(con);
@@ -891,9 +891,9 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			plan_cache = context.registered_state->GetOrCreate<RefreshPlanCache>("openivm_refresh_plan_cache", context);
 		}
 	}
-	optional<Connection> fresh_connection;
+	unique_ptr<Connection> fresh_connection;
 	if (!plan_cache) {
-		fresh_connection.emplace(*context.db);
+		fresh_connection = make_uniq<Connection>(*context.db);
 	}
 	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
 	SqlUtils::CopyTimeZone(context, *exec_con.context);
@@ -2330,7 +2330,7 @@ struct MaterializedViewNames {
 // here and in GenerateRefreshSQL.
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const RefreshTarget &target,
-                                               shared_ptr<const RefreshMetadata::ViewRecord> view_record,
+                                               const shared_ptr<const RefreshMetadata::ViewRecord> &view_record,
                                                bool shapes_are_exact, MaterializedViewNames &view_names,
                                                Value &creation_collation, Value &creation_search_path,
                                                Value &creation_timezone) {
@@ -2512,6 +2512,26 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	return stamped;
 }
 
+// Drops the pending attachment uses of a refresh program unless its expansion succeeds (see RefreshQuery).
+class PendingAttachmentUses {
+public:
+	explicit PendingAttachmentUses(ClientContext &context) : context(context) {
+	}
+	~PendingAttachmentUses() {
+		auto state = QueryAttachmentUses::TryGet(context);
+		if (!keep && state) {
+			state->DropPending();
+		}
+	}
+	void Keep() {
+		keep = true;
+	}
+
+private:
+	ClientContext &context;
+	bool keep = false;
+};
+
 static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	if (pipeline) {
 		PipelineTargets(parameters);
@@ -2587,9 +2607,10 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	}
 	RefreshMetadata metadata(metadata_con);
 	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
-	// The returned program runs in this query, after this expansion: DETACH of the catalogs it reads is refused until
-	// the query ends.
-	auto &program_uses = QueryAttachmentUses::Get(context).Use(context, RefreshOperation(parameters, pipeline));
+	// The returned program runs in the query this pragma expands into: DETACH of the catalogs it reads is refused until
+	// that query ends. An expansion that fails drops them.
+	auto &program_uses = QueryAttachmentUses::Pending(context, RefreshOperation(parameters, pipeline));
+	PendingAttachmentUses pending_uses(context);
 	program_uses.Add(SqlUtils::CurrentDatabase(metadata_con));
 
 	// Switch to each view's collation and TimeZone as its statements execute: a hook or concurrent SET GLOBAL may
@@ -2659,6 +2680,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		}
 	}
 	program += "SELECT true AS Success";
+	pending_uses.Keep();
 	return program;
 }
 

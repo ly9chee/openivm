@@ -725,6 +725,24 @@ SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), CO
 statement ok
 RESET openivm_test_fail_point;
 
+# Also when EXPLAIN ANALYZE runs the rename.
+statement ok
+SET openivm_test_concurrent_sql = 'EXPLAIN ANALYZE ALTER DATABASE swap SET ALIAS TO swap_saved';
+INSERT INTO swap.src VALUES (306, 1, 1000);
+SET openivm_test_fail_point = 'concurrent_commit_before_publication';
+
+statement ok
+PRAGMA refresh('swap.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
+
+statement ok
+RESET openivm_test_fail_point;
+
 # A native view over a source in the lake: the refresh uses the source's lake too. Without the refusal, an empty
 # delta probe in lake B would have moved the watermark past the insert into A.
 statement ok

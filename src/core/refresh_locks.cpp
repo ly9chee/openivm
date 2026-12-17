@@ -11,6 +11,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
@@ -635,6 +636,13 @@ void TransactionalMVLockState::SetMutationOwner(const void *owner_token) {
 
 void TransactionalMVLockState::DeferDeltaCleanup(vector<string> statements) {
 	lock_guard<mutex> guard(state_lock);
+	if (deferred_delta_cleanup.empty() && !statements.empty()) {
+		// Read while the refresh holds its attachments (see AttachmentUse): no name can change meanwhile.
+		deferred_cleanup_attachments.clear();
+		for (auto &database : DatabaseManager::Get(owner).GetDatabases()) {
+			deferred_cleanup_attachments.emplace_back(database->GetName().GetIdentifierName(), database->oid);
+		}
+	}
 	for (auto &statement : statements) {
 		AddUnique(deferred_delta_cleanup, std::move(statement));
 	}
@@ -649,6 +657,19 @@ void TransactionalMVLockState::TransactionCommit(MetaTransaction &transaction, C
 			entry.second->RecordCommit();
 		}
 		cleanup.swap(deferred_delta_cleanup);
+		// The deferred statements name the tables they delete from. Another connection may have detached a database
+		// and attached another under its name since: skip them then. They only delete delta rows every consumer has
+		// read, which the delta tables can keep.
+		auto &manager = DatabaseManager::Get(owner);
+		for (auto &attachment : deferred_cleanup_attachments) {
+			auto current = manager.GetDatabase(Identifier(attachment.first));
+			if (!cleanup.empty() && (!current || current->oid != attachment.second)) {
+				Printer::Print("OpenIVM transaction ended; external delta cleanup skipped: catalog '" +
+				               attachment.first + "' was detached or attached again");
+				cleanup.clear();
+			}
+		}
+		deferred_cleanup_attachments.clear();
 		source_cleanup.swap(deferred_source_delta_cleanup);
 		source_cleanup.insert(source_cleanup.end(), allocated_source_deltas.begin(), allocated_source_deltas.end());
 		allocated_source_deltas.clear();
@@ -828,6 +849,7 @@ void TransactionalMVLockState::Release() {
 	OPENIVM_DEBUG_PRINT("[LOCK] release database mutation lock owner=%p\n", static_cast<void *>(&owner));
 	refresh_optimizers.reset();
 	deferred_delta_cleanup.clear();
+	deferred_cleanup_attachments.clear();
 	deferred_source_delta_cleanup.clear();
 	allocated_source_deltas.clear();
 	dropped_source_deltas.clear();

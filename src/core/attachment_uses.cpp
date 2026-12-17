@@ -5,6 +5,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/database_path_and_type.hpp"
 #include "duckdb/parser/parsed_data/alter_database_info.hpp"
@@ -39,14 +40,15 @@ optional_idx AttachmentUseRegistry::Acquire(DatabaseInstance &db, const string &
 	auto attachment = AttachedId(db, catalog);
 	if (attachment.IsValid() && (!expected.IsValid() || expected.GetIndex() == attachment.GetIndex())) {
 		users[attachment.GetIndex()].push_back(operation);
+		name_users[catalog].push_back(operation);
 	}
 	return attachment;
 }
 
-void AttachmentUseRegistry::Release(idx_t attachment, const string &operation) {
-	lock_guard<mutex> guard(lock);
-	auto entry = users.find(attachment);
-	if (entry == users.end()) {
+template <class MAP, class KEY>
+static void RemoveUse(MAP &map, const KEY &key, const string &operation) {
+	auto entry = map.find(key);
+	if (entry == map.end()) {
 		return;
 	}
 	auto &operations = entry->second;
@@ -55,18 +57,36 @@ void AttachmentUseRegistry::Release(idx_t attachment, const string &operation) {
 		operations.erase(position);
 	}
 	if (operations.empty()) {
-		users.erase(entry);
+		map.erase(entry);
 	}
 }
 
-void AttachmentUseRegistry::BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement) {
+void AttachmentUseRegistry::Release(idx_t attachment, const string &catalog, const string &operation) {
+	lock_guard<mutex> guard(lock);
+	RemoveUse(users, attachment, operation);
+	RemoveUse(name_users, catalog, operation);
+}
+
+void AttachmentUseRegistry::BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement,
+                                        bool vacant_only) {
 	lock_guard<mutex> guard(lock);
 	for (auto &catalog : catalogs) {
 		auto attachment = AttachedId(db, catalog);
-		auto entry = attachment.IsValid() ? users.find(attachment.GetIndex()) : users.end();
-		if (entry != users.end() && !entry->second.empty()) {
+		if (vacant_only && attachment.IsValid()) {
+			continue;
+		}
+		// The attachment the name holds, and the name itself: an operation keeps using it by name.
+		auto by_attachment = attachment.IsValid() ? users.find(attachment.GetIndex()) : users.end();
+		auto by_name = name_users.find(catalog);
+		const string *operation = nullptr;
+		if (by_attachment != users.end() && !by_attachment->second.empty()) {
+			operation = &by_attachment->second.front();
+		} else if (by_name != name_users.end() && !by_name->second.empty()) {
+			operation = &by_name->second.front();
+		}
+		if (operation) {
 			throw CatalogException("Cannot %s '%s': OpenIVM is using it to %s. Retry after that has finished.",
-			                       statement, catalog, entry->second.front());
+			                       statement, catalog, *operation);
 		}
 	}
 	for (auto &catalog : catalogs) {
@@ -90,7 +110,7 @@ AttachmentUse::AttachmentUse(DatabaseInstance &db_p, string operation_p)
 
 AttachmentUse::~AttachmentUse() {
 	for (auto &attachment : attachments) {
-		registry->Release(attachment.second, operation);
+		registry->Release(attachment.second, attachment.first, operation);
 	}
 }
 
@@ -164,9 +184,46 @@ optional_ptr<QueryAttachmentUses> QueryAttachmentUses::TryGet(ClientContext &con
 	return context.registered_state->Get<QueryAttachmentUses>(QUERY_ATTACHMENT_USES).get();
 }
 
-AttachmentUse &QueryAttachmentUses::Use(ClientContext &context, const string &operation) {
-	uses.push_back(make_uniq<AttachmentUse>(*context.db, operation));
-	return *uses.back();
+// Whether a statement of a query runs: planning outside one (ExtractPlan, Prepare, a pragma's expansion) has no
+// query end to release a use at.
+static bool InQuery(ClientContext &context) {
+	return context.transaction.HasActiveTransaction() && context.transaction.GetActiveQuery() != MAXIMUM_QUERY_ID;
+}
+
+AttachmentUse &QueryAttachmentUses::Use(ClientContext &context, const string &operation,
+                                        unique_ptr<AttachmentUse> &local) {
+	if (!InQuery(context)) {
+		local = make_uniq<AttachmentUse>(*context.db, operation);
+		return *local;
+	}
+	auto &state = Get(context);
+	state.uses.push_back(make_uniq<AttachmentUse>(*context.db, operation));
+	return *state.uses.back();
+}
+
+AttachmentUse &QueryAttachmentUses::Pending(ClientContext &context, const string &operation) {
+	auto &state = Get(context);
+	state.pending.push_back(make_uniq<AttachmentUse>(*context.db, operation));
+	return *state.pending.back();
+}
+
+void QueryAttachmentUses::DropPending() {
+	pending.clear();
+}
+
+void QueryAttachmentUses::QueryBegin(ClientContext &context) {
+	for (auto &use : pending) {
+		uses.push_back(std::move(use));
+	}
+	pending.clear();
+}
+
+void QueryAttachmentUses::TransactionCommit(MetaTransaction &transaction, ClientContext &context) {
+	DropPending();
+}
+
+void QueryAttachmentUses::TransactionRollback(MetaTransaction &transaction, ClientContext &context) {
+	DropPending();
 }
 
 optional_idx QueryAttachmentUses::Attachment(const string &catalog) const {
@@ -198,9 +255,9 @@ struct AttachmentGuardState : public GlobalSourceState {
 class PhysicalAttachmentGuard : public PhysicalOperator {
 public:
 	PhysicalAttachmentGuard(PhysicalPlan &physical_plan, PhysicalOperator &statement_p, vector<string> catalogs_p,
-	                        string kind_p)
+	                        string kind_p, bool vacant_only_p)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, statement_p.GetTypes(), 1),
-	      statement(statement_p), catalogs(std::move(catalogs_p)), kind(std::move(kind_p)) {
+	      statement(statement_p), catalogs(std::move(catalogs_p)), kind(std::move(kind_p)), vacant_only(vacant_only_p) {
 	}
 
 	bool IsSource() const override {
@@ -220,7 +277,7 @@ public:
 		state.finished = true;
 		auto &db = *context.client.db;
 		auto registry = AttachmentUseRegistry::Get(db);
-		registry->BeginDetach(db, catalogs, kind);
+		registry->BeginDetach(db, catalogs, kind, vacant_only);
 		OPENIVM_DEBUG_PRINT("[ATTACHMENT] %s of %s admitted\n", kind.c_str(), catalogs.front().c_str());
 		try {
 			auto statement_state = statement.GetGlobalSourceState(context.client);
@@ -246,16 +303,19 @@ private:
 	PhysicalOperator &statement;
 	const vector<string> catalogs;
 	const string kind;
+	const bool vacant_only;
 };
 
 class LogicalAttachmentGuard : public LogicalExtensionOperator {
 public:
-	LogicalAttachmentGuard(unique_ptr<LogicalOperator> statement_p, vector<string> catalogs_p, string kind_p)
-	    : statement(std::move(statement_p)), catalogs(std::move(catalogs_p)), kind(std::move(kind_p)) {
+	LogicalAttachmentGuard(unique_ptr<LogicalOperator> statement_p, vector<string> catalogs_p, string kind_p,
+	                       bool vacant_only_p)
+	    : statement(std::move(statement_p)), catalogs(std::move(catalogs_p)), kind(std::move(kind_p)),
+	      vacant_only(vacant_only_p) {
 	}
 
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		return planner.Make<PhysicalAttachmentGuard>(planner.CreatePlan(*statement), catalogs, kind);
+		return planner.Make<PhysicalAttachmentGuard>(planner.CreatePlan(*statement), catalogs, kind, vacant_only);
 	}
 
 	vector<ColumnBinding> GetColumnBindings() override {
@@ -284,27 +344,22 @@ private:
 	unique_ptr<LogicalOperator> statement;
 	const vector<string> catalogs;
 	const string kind;
+	const bool vacant_only;
 };
 
 } // namespace
 
-void QueryAttachmentUses::GuardDetach(PlannerExtensionInput &input, BoundStatement &statement) {
-	if (!statement.plan) {
-		return;
-	}
-	auto &context = input.context;
+// Wraps `plan`, or the operator under it that changes which database a name holds (as under EXPLAIN ANALYZE), in a
+// LogicalAttachmentGuard.
+static void GuardNameChanges(ClientContext &context, unique_ptr<LogicalOperator> &plan) {
 	vector<string> catalogs;
 	string kind;
-	auto &plan = *statement.plan;
-	if (plan.type == LogicalOperatorType::LOGICAL_DETACH) {
-		catalogs.push_back(plan.Cast<LogicalDetach>().info->name.GetIdentifierName());
+	bool vacant_only = false;
+	if (plan->type == LogicalOperatorType::LOGICAL_DETACH) {
+		catalogs.push_back(plan->Cast<LogicalDetach>().info->name.GetIdentifierName());
 		kind = "DETACH";
-	} else if (plan.type == LogicalOperatorType::LOGICAL_ATTACH) {
-		auto &info = *plan.Cast<LogicalAttach>().info;
-		if (info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
-			// A plain ATTACH only takes a name no database holds; it cannot take one away from an operation.
-			return;
-		}
+	} else if (plan->type == LogicalOperatorType::LOGICAL_ATTACH) {
+		auto &info = *plan->Cast<LogicalAttach>().info;
 		auto catalog = info.name.GetIdentifierName();
 		if (catalog.empty()) {
 			// The name ATTACH derives from the path, as PhysicalAttach derives it.
@@ -315,24 +370,37 @@ void QueryAttachmentUses::GuardDetach(PlannerExtensionInput &input, BoundStateme
 			    AttachedDatabase::ExtractDatabaseName(path, FileSystem::GetFileSystem(context)).GetIdentifierName();
 		}
 		catalogs.push_back(catalog);
-		kind = "ATTACH OR REPLACE";
-	} else if (plan.type == LogicalOperatorType::LOGICAL_ALTER) {
-		auto &info = *plan.Cast<LogicalAlter>().info;
-		if (info.type != AlterType::ALTER_DATABASE) {
+		if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			kind = "ATTACH OR REPLACE";
+		} else {
+			// Fails, or does nothing, if the name holds a database; it can still take a vacant name in use.
+			kind = "ATTACH";
+			vacant_only = true;
+		}
+	} else if (plan->type == LogicalOperatorType::LOGICAL_ALTER) {
+		auto &info = *plan->Cast<LogicalAlter>().info;
+		if (info.type != AlterType::ALTER_DATABASE ||
+		    info.Cast<AlterDatabaseInfo>().alter_database_type != AlterDatabaseType::RENAME_DATABASE) {
 			return;
 		}
-		auto &database_info = info.Cast<AlterDatabaseInfo>();
-		if (database_info.alter_database_type != AlterDatabaseType::RENAME_DATABASE) {
-			return;
-		}
+		auto &rename = info.Cast<RenameDatabaseInfo>();
 		// Both names: the old one loses its database, and the new one must not be taken up meanwhile.
-		catalogs.push_back(database_info.GetQualifiedName().Catalog().GetIdentifierName());
-		catalogs.push_back(database_info.Cast<RenameDatabaseInfo>().new_name.GetIdentifierName());
+		catalogs.push_back(rename.GetQualifiedName().Catalog().GetIdentifierName());
+		catalogs.push_back(rename.new_name.GetIdentifierName());
 		kind = "rename";
 	} else {
+		for (auto &child : plan->children) {
+			GuardNameChanges(context, child);
+		}
 		return;
 	}
-	statement.plan = make_uniq<LogicalAttachmentGuard>(std::move(statement.plan), std::move(catalogs), std::move(kind));
+	plan = make_uniq<LogicalAttachmentGuard>(std::move(plan), std::move(catalogs), std::move(kind), vacant_only);
+}
+
+void QueryAttachmentUses::GuardDetach(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (statement.plan) {
+		GuardNameChanges(input.context, statement.plan);
+	}
 }
 
 } // namespace duckdb

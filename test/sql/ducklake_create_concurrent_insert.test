@@ -192,6 +192,20 @@ SELECT count(*) FROM ((SELECT * FROM dl.fresh EXCEPT ALL SELECT k, COUNT(*) FROM
 ----
 0
 
+# Its program could not bring back a plain view or table of the name it would drop, so such a name is refused.
+statement ok
+CREATE VIEW dl.plain AS SELECT 1 AS x;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.plain AS SELECT k, CAST(v AS INTEGER) AS v FROM dl.src;
+----
+Cannot CREATE OR REPLACE MATERIALIZED VIEW "plain": view "plain" in "dl"."main" is not a materialized view. Drop it first.
+
+query I
+SELECT x FROM dl.plain;
+----
+1
+
 # A replacement's sources, watermarks and definition commit together. One that stops before that commit leaves the
 # replaced view's metadata, which still reads dl.a, and the mark: the next refresh recomputes the view over dl.a,
 # and later inserts into dl.a are still tracked.

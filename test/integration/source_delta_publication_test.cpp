@@ -4,6 +4,7 @@
 #include "core/parser.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/attachment_uses.hpp"
 #include "core/published_view.hpp"
 #include "core/refresh_locks.hpp"
 #include "mutation_gate_test_access.hpp"
@@ -14,6 +15,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/planner/logical_operator.hpp"
 #include "rules/column_hider.hpp"
 
 #include <chrono>
@@ -1211,6 +1213,69 @@ static void TestPreparedExpiryParameters(const string &path, const string &repos
 	         "A prepared expiry removed the snapshot a publication reads");
 }
 
+// A name an operation uses can become vacant without a statement, as the rollback of an uncommitted ATTACH detaches
+// it. No ATTACH or rename may give the name to another database while the operation runs.
+static void TestVacantNameInUse() {
+	std::cerr << "CASE a vacant name in use cannot be attached again" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &instance = *db.instance;
+	Execute(con, "ATTACH ':memory:' AS used; ATTACH ':memory:' AS spare;");
+	{
+		AttachmentUse use(instance, "test operation");
+		if (!use.Add("used").IsValid()) {
+			throw InvalidInputException("Could not use an attached database");
+		}
+		// As a rollback detaches it: without a statement.
+		con.context->RunFunctionInTransaction([&]() {
+			DatabaseManager::Get(instance).DetachDatabase(*con.context, Identifier("used"),
+			                                              OnEntryNotFound::THROW_EXCEPTION);
+		});
+		for (auto &sql : {"ATTACH ':memory:' AS used", "ALTER DATABASE spare SET ALIAS TO used"}) {
+			auto result = con.Query(sql);
+			if (!result->HasError() ||
+			    result->GetError().find("OpenIVM is using it to test operation") == string::npos) {
+				throw InvalidInputException("%s took a name in use: %s", sql,
+				                            result->HasError() ? result->GetError() : string("it succeeded"));
+			}
+		}
+	}
+	Execute(con, "ATTACH ':memory:' AS used;");
+}
+
+// A plan that is only extracted, of a DETACH or of an expiry, leaves no DETACH mark and no attachment use behind:
+// it gets no query end to release them, even when its connection stays in an open transaction.
+static void TestPlanOnlyBindsHoldNothing(const string &path, const string &repository) {
+	std::cerr << "CASE extracted plans hold no attachment" << std::endl;
+	DBConfig config;
+	config.SetOptionByName(Identifier("allow_unsigned_extensions"), Value::BOOLEAN(true));
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	Connection other(db);
+	Execute(con, "SET extension_directory = " + Value(path + "_extensions").ToSQLString() + "; INSTALL ducklake FROM " +
+	                 Value(repository).ToSQLString() + "; LOAD ducklake;");
+	Execute(con, "SET openivm_disable_daemon=true; ATTACH " + Value("ducklake:" + path + ".ducklake").ToSQLString() +
+	                 " AS dl (DATA_PATH " + Value(path + "_files").ToSQLString() + ");");
+	Execute(con, "CREATE TABLE dl.src(k INTEGER, v INTEGER); INSERT INTO dl.src SELECT i % 5, i FROM range(100) t(i);");
+	Execute(con, "CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;");
+	for (bool explicit_transaction : {false, true}) {
+		if (explicit_transaction) {
+			Execute(con, "BEGIN;");
+		}
+		con.ExtractPlan("DETACH dl");
+		// A refresh on another connection is not refused as if a DETACH of `dl` were running.
+		Execute(other, "INSERT INTO dl.src VALUES (1, 1000); PRAGMA refresh('dl.totals');");
+		con.ExtractPlan("CALL ducklake_expire_snapshots('dl', older_than => now(), dry_run => true)");
+		// Nor is a rename, which is guarded as DETACH is, refused as if an expiry were using `dl`.
+		Execute(other, "ALTER DATABASE dl SET ALIAS TO dl_renamed; ALTER DATABASE dl_renamed SET ALIAS TO dl;");
+		if (explicit_transaction) {
+			Execute(con, "ROLLBACK;");
+		}
+	}
+	CheckBag(con, "SELECT * FROM dl.totals", "SELECT k, SUM(v) FROM dl.src GROUP BY k",
+	         "A refresh after an extracted plan is not exact");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2 && argc != 3) {
 		std::cerr << "Usage: source_delta_publication_test <fresh-database-path> [<DuckLake extension repository>]"
@@ -1219,8 +1284,10 @@ int main(int argc, char **argv) {
 	}
 	try {
 		TestPublicationPinsOfDetachedCatalogs();
+		TestVacantNameInUse();
 		if (argc == 3) {
 			TestPreparedExpiryParameters(string(argv[1]) + ".prepared-expiry", argv[2]);
+			TestPlanOnlyBindsHoldNothing(string(argv[1]) + ".plan-only", argv[2]);
 		}
 		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);

@@ -246,6 +246,9 @@ private:
 	ClientContext &owner;
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
+	// The database each attached name held when the first cleanup was deferred. The cleanup names its tables:
+	// it is skipped if a name holds another database by the time it runs.
+	vector<pair<string, idx_t>> deferred_cleanup_attachments;
 	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
 	struct CollationSwitch {
 		idx_t id;

@@ -1,0 +1,50 @@
+# name: test/sql/detach_deferred_delta_cleanup.test
+# description: The delta cleanup a refresh defers to the end of its transaction never deletes from another database attached under the source's name meanwhile
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH '{TEST_DIR}/deferred_cleanup_ext.db' AS ext;
+ATTACH '{TEST_DIR}/deferred_cleanup_other.db' AS other_ext;
+CREATE TABLE ext.src(k INTEGER, v INTEGER);
+INSERT INTO ext.src SELECT i % 3, i FROM range(10) t(i);
+CREATE MATERIALIZED VIEW m AS SELECT k, SUM(v) AS s FROM ext.src GROUP BY k;
+INSERT INTO ext.src VALUES (1, 100);
+CREATE TABLE other_ext.main.openivm_delta_src AS SELECT * FROM ext.main.openivm_delta_src;
+DETACH other_ext;
+
+statement ok
+BEGIN;
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+statement ok
+PRAGMA refresh('m');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM m EXCEPT ALL SELECT k, SUM(v) FROM ext.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM ext.src GROUP BY k EXCEPT ALL SELECT * FROM m));
+----
+0
+
+# The PRAGMA's query has ended: another connection can detach the source's database and attach another one under
+# its name, with a delta table of the same name.
+statement ok con2
+DETACH ext;
+
+statement ok con2
+ATTACH '{TEST_DIR}/deferred_cleanup_other.db' AS ext;
+
+statement ok
+COMMIT;
+
+statement ok
+RESET openivm_refresh_mode;
+
+query I
+SELECT count(*) FROM ext.main.openivm_delta_src;
+----
+1

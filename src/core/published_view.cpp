@@ -344,11 +344,13 @@ static ExpirySelection SelectExpiredSnapshots(ClientContext &context, const Boun
 }
 
 // Keeps the attachment `expiry` bound to until the end of the query that calls it: it selects snapshots and reads
-// pins on other connections, by the catalog's name, before the call itself runs.
-static void UseExpiryAttachment(ClientContext &context, const BoundExpiry &expiry) {
-	QueryAttachmentUses::Get(context)
-	    .Use(context, "run " + string(EXPIRE_SNAPSHOTS_FUNCTION) + " on it")
+// pins on other connections, by the catalog's name, before the call itself runs. Outside a query, the returned use
+// holds it, for as long as the caller keeps it.
+static unique_ptr<AttachmentUse> UseExpiryAttachment(ClientContext &context, const BoundExpiry &expiry) {
+	unique_ptr<AttachmentUse> local;
+	QueryAttachmentUses::Use(context, "run " + string(EXPIRE_SNAPSHOTS_FUNCTION) + " on it", local)
 	    .Add(expiry.catalog, expiry.attachment);
+	return local;
 }
 
 // Whether a call binds to DuckLake's ducklake_expire_snapshots, resolved as the binder resolves it. A
@@ -406,7 +408,7 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 		return;
 	}
 	// Until the call has run, DETACH of the attachment it bound to is refused.
-	UseExpiryAttachment(input.context, *expiry);
+	auto planning_use = UseExpiryAttachment(input.context, *expiry);
 	// Expire DuckLake's selection minus the pinned snapshots, in the attachment the call bound to: the caller's
 	// transaction resolves the name to it again.
 	auto selection = SelectExpiredSnapshots(input.context, *expiry);
@@ -443,7 +445,7 @@ void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatemen
 		if (expiry.IsDryRun()) {
 			return;
 		}
-		UseExpiryAttachment(input.context, expiry);
+		auto planning_use = UseExpiryAttachment(input.context, expiry);
 		auto selection = SelectExpiredSnapshots(input.context, expiry);
 		for (auto id : selection.selected) {
 			if (selection.pinned.count(id)) {

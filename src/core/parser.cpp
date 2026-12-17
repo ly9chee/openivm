@@ -286,9 +286,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
 	// Planning and the staged program read and write the view's catalog, its metadata and its sources by name, in
 	// several transactions: DETACH of them is refused until this statement ends.
-	auto &attachment_use =
-	    QueryAttachmentUses::Get(context).Use(context, string(parse_data_ref.is_replace ? "replace" : "create") +
-	                                                       " materialized view '" + parse_data_ref.target_name + "'");
+	unique_ptr<AttachmentUse> planning_attachment_use;
+	auto &attachment_use = QueryAttachmentUses::Use(context,
+	                                                string(parse_data_ref.is_replace ? "replace" : "create") +
+	                                                    " materialized view '" + parse_data_ref.target_name + "'",
+	                                                planning_attachment_use);
 	attachment_use.Add(target.catalog_name);
 	// Apply a newly configured metadata schema before reading metadata: move existing
 	// metadata there, or create it for a catalog's first materialized view.
@@ -521,6 +523,24 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			}
 			throw CatalogException("%s \"%s\" already exists in \"%s\".\"%s\"", kind, sql_view_name,
 			                       view_target_catalog, view_target_schema);
+		}
+	}
+	if (target_is_ducklake && parse_data_ref.is_replace && !replaces_view) {
+		// CREATE OR REPLACE of a name that holds no materialized view creates one as CREATE does. Its DuckLake program
+		// cannot drop a table or plain view of that name and bring it back if the load then fails: refuse instead.
+		// The objects an interrupted CREATE of this view retained are replaced, as recovery with CREATE OR REPLACE
+		// does (docs/internals/metadata-placement.md); its maintenance table or publication identifies them.
+		auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, view_target_catalog, view_target_schema,
+		                                   sql_view_name);
+		bool retained_by_create =
+		    RelationExists(context, internal_target_catalog, internal_target_schema, data_table) ||
+		    RelationExists(context, internal_target_catalog, internal_target_schema, PublishedViewName(view_name));
+		if (entry && !retained_by_create) {
+			throw CatalogException(
+			    "Cannot CREATE OR REPLACE MATERIALIZED VIEW \"%s\": %s \"%s\" in \"%s\".\"%s\" is not a "
+			    "materialized view. Drop it first.",
+			    sql_view_name, entry->type == CatalogType::TABLE_ENTRY ? "table" : "view", sql_view_name,
+			    view_target_catalog, view_target_schema);
 		}
 	}
 
@@ -1790,6 +1810,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		ddl.push_back(string(replaced_shared_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + qdt);
 		ddl.push_back("DROP TABLE IF EXISTS " + qdv_drop);
+		if (target_is_ducklake) {
+			// A publication an interrupted CREATE of this view retained: the program creates it anew.
+			auto retained_publication =
+			    SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, internal_target_catalog,
+			                          internal_target_schema, PublishedViewName(view_name));
+			if (retained_publication) {
+				ddl.push_back(string(retained_publication->type == CatalogType::VIEW_ENTRY ? "DROP VIEW IF EXISTS "
+				                                                                           : "DROP TABLE IF EXISTS ") +
+				              published);
+			}
+			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix +
+			              SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(PublishedViewName(view_name))));
+		}
 		for (auto &aux_table : replaced_auxiliary_tables) {
 			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
 		}

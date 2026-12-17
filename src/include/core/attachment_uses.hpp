@@ -33,16 +33,21 @@ public:
 	// statement that detaches or renames `catalog` executes.
 	optional_idx Acquire(DatabaseInstance &db, const string &catalog, const string &operation,
 	                     optional_idx expected = optional_idx());
-	void Release(idx_t attachment, const string &operation);
-	// Throws when an operation uses the attachment one of `catalogs` names, which `statement` would take away from its
-	// name. Otherwise no operation starts to use these names until EndDetach.
-	void BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement);
+	void Release(idx_t attachment, const string &catalog, const string &operation);
+	// Throws when an operation uses one of `catalogs`: the attachment the name holds, which `statement` would take
+	// away from it, or the name itself, which `statement` would give to another database. A name an operation uses can
+	// be vacant if the database was detached without a statement, as the rollback of an ATTACH does. With
+	// `vacant_only`, a statement that only attaches, the check applies to vacant names only: one that holds a database
+	// makes the statement fail or do nothing. Otherwise no operation starts to use these names until EndDetach.
+	void BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement,
+	                 bool vacant_only = false);
 	void EndDetach(const vector<string> &catalogs);
 
 private:
 	mutex lock;
-	// The operations using each attachment, one entry per use.
+	// The operations using each attachment, and each name, one entry per use.
 	unordered_map<idx_t, vector<string>> users;
+	case_insensitive_map_t<vector<string>> name_users;
 	// The number of executing statements detaching or renaming each name.
 	case_insensitive_map_t<idx_t> detaching;
 };
@@ -76,27 +81,37 @@ private:
 };
 
 // Uses that last until the end of the current query: CREATE MATERIALIZED VIEW and snapshot expiry span the planning
-// and the execution of their statement, and a refresh in an explicit transaction runs the program it returns in the
-// same query.
+// and the execution of their statement. A plan that is only extracted or prepared gets no query end, so outside a
+// query a use is held by its caller instead. A refresh in an explicit transaction is a pragma whose expansion runs in
+// the next query; its use is pending until that query begins.
 class QueryAttachmentUses : public ClientContextState {
 public:
 	static QueryAttachmentUses &Get(ClientContext &context);
 	static optional_ptr<QueryAttachmentUses> TryGet(ClientContext &context);
 
-	// A new use by `operation` until the end of this query.
-	AttachmentUse &Use(ClientContext &context, const string &operation);
+	// A use by `operation` until the end of the current query; outside a query, a use `local` holds.
+	static AttachmentUse &Use(ClientContext &context, const string &operation, unique_ptr<AttachmentUse> &local);
+	// A use by `operation` for the next query of this connection. Dropped if the transaction ends first, or by
+	// DropPending.
+	static AttachmentUse &Pending(ClientContext &context, const string &operation);
+	void DropPending();
 	// The attachment a use of this query holds under `catalog`; invalid when none does.
 	optional_idx Attachment(const string &catalog) const;
 	// Whether every use of this query still finds its attachments under their names.
 	bool Unchanged() const;
+	void QueryBegin(ClientContext &context) override;
 	void QueryEnd() override;
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override;
 
-	// Post-bind hook: makes DETACH, ATTACH OR REPLACE and ALTER DATABASE ... RENAME check, when they execute, that no
-	// operation uses the attachment they would take away from its name (see AttachmentUseRegistry).
+	// Post-bind hook: makes DETACH, ATTACH and ALTER DATABASE ... RENAME check, when they execute, that no operation
+	// uses the attachment they would take away from its name, or the name they would give to another database (see
+	// AttachmentUseRegistry). Also when EXPLAIN ANALYZE runs them.
 	static void GuardDetach(PlannerExtensionInput &input, BoundStatement &statement);
 
 private:
 	vector<unique_ptr<AttachmentUse>> uses;
+	vector<unique_ptr<AttachmentUse>> pending;
 };
 
 } // namespace duckdb
