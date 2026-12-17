@@ -147,11 +147,10 @@ PublicationPinReservation::~PublicationPinReservation() {
 	}
 }
 
-bool PublicationPinReservation::TryReserve(DatabaseInstance &db, const string &catalog, int64_t snapshot) {
+bool PublicationPinReservation::TryReserve(DatabaseInstance &db, idx_t attachment, int64_t snapshot) {
 	if (!pins) {
 		pins = db.GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
 	}
-	auto attachment = AttachmentId(db, catalog);
 	if (!pins->TryReserve(db, attachment, snapshot)) {
 		return false;
 	}
@@ -448,7 +447,22 @@ void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatemen
 
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
                                    const string &data_table, const string &query,
-                                   PublicationPinReservation &reservation) {
+                                   PublicationPinReservation &reservation, optional_idx committed_attachment) {
+	idx_t attachment;
+	if (committed_attachment.IsValid()) {
+		// The transaction keeps the attachment it resolves the name to here, and its reads and the publication
+		// all go to it.
+		D_ASSERT(con.context->transaction.HasActiveTransaction());
+		auto attached = DatabaseManager::Get(*con.context).GetDatabase(*con.context, Identifier(catalog));
+		if (!attached || attached->oid != committed_attachment.GetIndex()) {
+			throw CatalogException("Could not publish '%s': DuckLake catalog '%s' was detached or attached again "
+			                       "after the refresh committed its data. The next refresh recomputes the view.",
+			                       published, catalog);
+		}
+		attachment = attached->oid;
+	} else {
+		attachment = AttachmentId(*con.context->db, catalog);
+	}
 	// The newest snapshot committed to the catalog from this database: the refresh's own commit, or a later
 	// one in which its maintenance table is unchanged, since refreshes of one view are serialized. An empty
 	// refresh can have no commit of its own; its maintenance is unchanged.
@@ -459,7 +473,7 @@ string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const
 	                                 "SELECT COALESCE((SELECT id FROM " + quoted_catalog +
 	                                     ".last_committed_snapshot()), " + current_snapshot + ")",
 	                                 what);
-	while (!reservation.TryReserve(*con.context->db, catalog, snapshot)) {
+	while (!reservation.TryReserve(*con.context->db, attachment, snapshot)) {
 		// An expiry selected snapshots through this one while it was not pinned yet, and may still remove it.
 		// The snapshot current now holds the same maintenance table, and no expiry has selected it: DuckLake
 		// never selects the newest snapshot.

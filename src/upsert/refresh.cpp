@@ -22,8 +22,10 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/enums/catalog_type.hpp"
 #include "duckdb/common/printer.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
@@ -660,13 +662,45 @@ static string ParameterizeRefreshDelta(Connection &con, const string &statement,
 	return insert.select_statement->ToString();
 }
 
+// The id of the attachment `catalog` names: in the transaction of `con` when it has one, which keeps that
+// attachment, and otherwise now. Invalid when the name is not attached.
+static optional_idx CatalogAttachment(DatabaseInstance &db, const string &catalog,
+                                      optional_ptr<Connection> con = nullptr) {
+	auto &manager = DatabaseManager::Get(db);
+	if (con && con->context->transaction.HasActiveTransaction()) {
+		auto attached = manager.GetDatabase(*con->context, Identifier(catalog));
+		return attached ? optional_idx(attached->oid) : optional_idx();
+	}
+	auto attached = manager.GetDatabase(Identifier(catalog));
+	return attached ? optional_idx(attached->oid) : optional_idx();
+}
+
+// A cross-system refresh stays on the attachment its view's catalog named when the refresh started: another
+// connection can detach the name and attach another lake under it meanwhile. The refresh then stops rather than
+// read, write or publish there. A data transaction that resolved the other lake rolls back; an interruption marker
+// already committed stays set, so the next refresh recomputes the view.
+static void RequireRefreshAttachment(DatabaseInstance &db, const string &catalog, optional_idx attachment,
+                                     const string &display_name, optional_ptr<Connection> con = nullptr) {
+	if (!attachment.IsValid()) {
+		return;
+	}
+	auto current = CatalogAttachment(db, catalog, con);
+	if (!current.IsValid() || current.GetIndex() != attachment.GetIndex()) {
+		throw CatalogException("IVM refresh of '%s' stopped: catalog '%s' was detached or attached again during the "
+		                       "refresh. Retry the refresh.",
+		                       display_name, catalog);
+	}
+}
+
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
 // Returns false when the refresh was deferred: nothing was read, written or checkpointed.
+// `attachment` is the attachment of the view's catalog when the refresh started, for a cross-system view; invalid
+// for a view whose data and metadata commit in one transaction.
 static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
                                const string &after_hook, idx_t attempt, bool allow_reclassification,
-                               bool allow_plan_cache) {
+                               bool allow_plan_cache, optional_idx attachment) {
 	const auto &view_catalog_name = target.view_catalog_name;
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &vn = target.view_name;
@@ -700,6 +734,8 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
+	// A retry after a concurrent source change included.
+	RequireRefreshAttachment(*context.db, view_catalog_name, attachment, display_name);
 	InjectConcurrentCommit(context, "concurrent_commit_before_pin", attempt);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
@@ -1289,6 +1325,9 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				MetadataLocator::FailPoint(context, "before_data_commit");
 				lease.Require(display_name);
 			}
+			// The data transaction keeps the attachment it resolved the view's catalog to, and the publication
+			// below goes to the same one.
+			RequireRefreshAttachment(*context.db, view_catalog_name, attachment, display_name, exec_con);
 			// A failure inside COMMIT leaves the outcome unknown; never compensate for it.
 			effects_may_be_committed = true;
 			data_may_be_committed = true;
@@ -1328,14 +1367,19 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 			auto prefix = SqlUtils::QualifiedPrefix(view_catalog_name, internal_schema_name);
 			// Expiry keeps the chosen snapshot until the view pinned to it has committed.
 			PublicationPinReservation pin_reservation;
+			// One transaction chooses the snapshot and publishes it, on the attachment that committed the data.
+			exec_con.BeginTransaction();
+			tx_open = true;
 			publish_sql = BuildSnapshotPublicationSQL(
 			    exec_con, view_catalog_name, prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)),
 			    prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(vn)),
-			    publication->Collection().GetValue(0, 0).ToString(), pin_reservation);
+			    publication->Collection().GetValue(0, 0).ToString(), pin_reservation, attachment);
 			set_archived_program();
 			data_may_be_committed = true;
 			InjectConcurrentCommit(context, "concurrent_commit_before_publication", attempt);
 			SqlUtils::QueryOrThrow(exec_con, publish_sql, "Could not advance snapshot publication for '%s': %s", vn);
+			exec_con.Commit();
+			tx_open = false;
 			profiler.AddStep("publish_snapshot", publication_start, "no physical publication copy");
 		}
 		if (cross_system && !meta_post_sql.empty()) {
@@ -1531,10 +1575,12 @@ static bool RefreshViewSerialized(ClientContext &context, const RefreshTarget &t
                                   const string &after_hook, bool allow_reclassification) {
 	bool allow_plan_cache = true;
 	idx_t attempt = 0;
+	const auto attachment =
+	    target.cross_system ? CatalogAttachment(*context.db, target.view_catalog_name) : optional_idx();
 	while (true) {
 		try {
 			return RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification,
-			                          allow_plan_cache);
+			                          allow_plan_cache, attachment);
 		} catch (const RefreshPlanCachePrepareException &) {
 			allow_plan_cache = false;
 		} catch (ConcurrentSourceChangeException &ex) {

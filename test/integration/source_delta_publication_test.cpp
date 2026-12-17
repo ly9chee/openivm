@@ -1143,10 +1143,10 @@ static void TestPublicationPinsOfDetachedCatalogs() {
 			                            pins->CatalogCount(), expected);
 		}
 	};
-	attach("held");
+	auto held = attach("held");
 	{
 		PublicationPinReservation reservation;
-		if (!reservation.TryReserve(instance, "held", 5)) {
+		if (!reservation.TryReserve(instance, held, 5)) {
 			throw InvalidInputException("Could not reserve a snapshot of a fresh attachment");
 		}
 		Execute(con, "DETACH held;");

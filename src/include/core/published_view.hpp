@@ -77,7 +77,8 @@ public:
 	PublicationPinReservation(const PublicationPinReservation &) = delete;
 	PublicationPinReservation &operator=(const PublicationPinReservation &) = delete;
 
-	bool TryReserve(DatabaseInstance &db, const string &catalog, int64_t snapshot);
+	// Reserves `snapshot` of the attachment with id `attachment`.
+	bool TryReserve(DatabaseInstance &db, idx_t attachment, int64_t snapshot);
 
 private:
 	shared_ptr<PublicationPins> pins;
@@ -85,10 +86,14 @@ private:
 };
 
 // The statement that pins `published` to a snapshot holding the committed maintenance table. `reservation`
-// protects that snapshot from expiry until the statement has committed.
+// protects that snapshot from expiry until the statement has committed. With `committed_attachment`, the id of
+// the attachment that committed the maintenance table, `con` is in the transaction that runs the statement:
+// the snapshot is read from that attachment, which the transaction keeps, and the call fails when `catalog` now
+// names another one.
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
                                    const string &data_table, const string &query,
-                                   PublicationPinReservation &reservation);
+                                   PublicationPinReservation &reservation,
+                                   optional_idx committed_attachment = optional_idx());
 string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns = {},
