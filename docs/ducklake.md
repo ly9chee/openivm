@@ -317,9 +317,12 @@ snapshots, so expiry removes everything else it would have removed. The snapshot
 refresh has chosen for its next pin is kept too, before the view moves to it. File cleanup
 and compaction keep the files a retained snapshot reads. Each refresh moves the
 pin forward, so a retained snapshot is released by the next refresh and the
-expiry after it. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
-`ducklake_expire_snapshots`, a call with a computed catalog name or a call with
-parameters, is refused if it would remove a pinned snapshot. OpenIVM reads the pins from the attachment's
+expiry after it. Arguments that bind to constants, such as
+`getvariable('expire_catalog')` or `now() - INTERVAL 1 DAY`, are evaluated
+for the rewrite. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
+`ducklake_expire_snapshots` or a call with parameters (`$1`, `$name`), is refused
+if it would remove a pinned snapshot; a dry run of such a call lists DuckLake's
+own selection, pinned snapshots included. OpenIVM reads the pins from the attachment's
 catalog, also for a lake attached `HIDDEN`, and the call fails if another
 connection detaches the lake or attaches another one under its name while the
 call selects its snapshots. A dry run (`dry_run => true`) lists the snapshots the

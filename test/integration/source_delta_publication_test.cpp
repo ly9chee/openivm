@@ -17,7 +17,6 @@
 #include "rules/column_hider.hpp"
 
 #include <chrono>
-#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <thread>
@@ -1172,13 +1171,9 @@ static void TestPreparedExpiryParameters(const string &path, const string &repos
 	std::cerr << "CASE prepared snapshot expiry uses the caller's parameter values" << std::endl;
 	DuckDB db(nullptr);
 	Connection con(db);
-	// A directory of its own, as the SQL tests use: the user's may hold DuckLake from another origin.
-	auto install = con.Query("SET extension_directory = " + Value(path + "_extensions").ToSQLString() +
-	                         "; INSTALL ducklake FROM " + Value(repository).ToSQLString() + "; LOAD ducklake;");
-	if (install->HasError()) {
-		std::cerr << "SKIP: no DuckLake extension under " << repository << ": " << install->GetError() << std::endl;
-		return;
-	}
+	// An extension directory of its own, as the SQL tests use: the user's may hold DuckLake from another origin.
+	Execute(con, "SET extension_directory = " + Value(path + "_extensions").ToSQLString() + "; INSTALL ducklake FROM " +
+	                 Value(repository).ToSQLString() + "; LOAD ducklake;");
 	Execute(con, "SET openivm_disable_daemon=true; ATTACH " + Value("ducklake:" + path + ".ducklake").ToSQLString() +
 	                 " AS dl (DATA_PATH " + Value(path + "_files").ToSQLString() + ");");
 	Execute(con, "CREATE TABLE dl.src(k INTEGER, v INTEGER); INSERT INTO dl.src SELECT i % 5, i FROM range(100) t(i);");
@@ -1214,21 +1209,16 @@ static void TestPreparedExpiryParameters(const string &path, const string &repos
 }
 
 int main(int argc, char **argv) {
-	if (argc != 2) {
-		std::cerr << "Usage: source_delta_publication_test <fresh-database-path>" << std::endl;
+	if (argc != 2 && argc != 3) {
+		std::cerr << "Usage: source_delta_publication_test <fresh-database-path> [<DuckLake extension repository>]"
+		          << std::endl;
 		return 2;
 	}
 	try {
 		TestPublicationPinsOfDetachedCatalogs();
-		// The DuckLake extension of this build, as the SQL tests install it: from the build's repository, by
-		// its absolute path.
-		char *binary = realpath(argv[0], nullptr);
-		auto build_directory = string(binary ? binary : argv[0]);
-		free(binary);
-		for (idx_t level = 0; level < 3; level++) {
-			build_directory = build_directory.substr(0, build_directory.find_last_of('/'));
+		if (argc == 3) {
+			TestPreparedExpiryParameters(string(argv[1]) + ".prepared-expiry", argv[2]);
 		}
-		TestPreparedExpiryParameters(string(argv[1]) + ".prepared-expiry", build_directory + "/repository");
 		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);
 		TestSharedMetadataUpgrade(false, true);
