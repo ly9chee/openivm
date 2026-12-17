@@ -58,7 +58,7 @@ namespace duckdb {
 
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const RefreshTarget &target, DeltaActivityResult *active_activity,
-                                const optional<string> &full_refresh_plan = {});
+                                optional_idx attachment, const optional<string> &full_refresh_plan = {});
 
 // User-facing "schema.name" for error messages; view_key is the internal storage key.
 static string DisplayViewName(RefreshMetadata &metadata, const string &view_schema_name, const string &view_key) {
@@ -751,6 +751,8 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	InjectConcurrentCommit(context, "concurrent_commit_before_pin", attempt);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
 	auto source_pins = PinDuckLakeSources(probe_con, probe_meta, target);
+	// The pins were read by the catalog's name.
+	RequireRefreshAttachment(*context.db, view_catalog_name, attachment, display_name);
 	// After the pin: a source view marks its refresh before it commits maintenance changes, so every such
 	// commit the pin includes is visible here, whichever client made it. One made after the pin fails the
 	// source check of this attempt, and the retry reads the marker.
@@ -815,7 +817,7 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 		auto delta_check_start = std::chrono::steady_clock::now();
 		// The shortcut advances DuckLake watermarks, which only the lease holder may do.
 		lease.Require(display_name);
-		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, skippable_plan)) {
+		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, target, &delta_activity, attachment, skippable_plan)) {
 			profiler.AddStep("check_empty_delta", delta_check_start, "no pending source changes");
 			profiler.AddTotal();
 			profiler.Flush();
@@ -1598,13 +1600,12 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 }
 
-// Returns false when the refresh was deferred (see RefreshViewAttempt).
+// Returns false when the refresh was deferred (see RefreshViewAttempt). `attachment` is the attachment of the
+// view's catalog when the refresh started, for a cross-system view.
 static bool RefreshViewSerialized(ClientContext &context, const RefreshTarget &target, bool skip_empty_refresh,
-                                  const string &after_hook, bool allow_reclassification) {
+                                  const string &after_hook, bool allow_reclassification, optional_idx attachment) {
 	bool allow_plan_cache = true;
 	idx_t attempt = 0;
-	const auto attachment =
-	    target.cross_system ? CatalogAttachment(*context.db, target.view_catalog_name) : optional_idx();
 	while (true) {
 		try {
 			return RefreshViewAttempt(context, target, skip_empty_refresh, after_hook, attempt, allow_reclassification,
@@ -1653,9 +1654,10 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 	return target;
 }
 
+// `attachment` is the attachment of the view's catalog when the refresh started (see RequireRefreshAttachment).
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const RefreshTarget &target, DeltaActivityResult *active_activity,
-                                const optional<string> &full_refresh_plan) {
+                                optional_idx attachment, const optional<string> &full_refresh_plan) {
 	const auto &view_name = target.view_name;
 	// An explicit recompute is also a repair path when no source deltas were captured.
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
@@ -1697,6 +1699,9 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		}
 	}
 
+	// The snapshots were read by the catalog's name.
+	RequireRefreshAttachment(*context.db, target.view_catalog_name, attachment,
+	                         DisplayViewName(metadata, target.view_schema_name, view_name));
 	for (auto &advance : activity.ducklake_snapshot_advances) {
 		if (advance.snapshot_id >= 0) {
 			metadata.UpdateDuckLakeRefreshMetadata(view_name, advance.table_name, advance.snapshot_id,
@@ -1787,6 +1792,9 @@ static bool AfterHookNeedsStaging(Connection &con, const string &hook_sql, const
 
 static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const RefreshTarget &target) {
 	const auto &view_name = target.view_name;
+	// The refresh, its empty-delta check and its retries stay on this attachment (see RequireRefreshAttachment).
+	const auto attachment =
+	    target.cross_system ? CatalogAttachment(*context.db, target.view_catalog_name) : optional_idx();
 	RefreshMetadata metadata(con);
 	// Only hook paths and their errors name the view; plain refreshes skip the metadata read.
 	auto display_name = [&]() {
@@ -1880,7 +1888,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	}
 	// An interrupted view must recompute even without pending deltas, or its marker stays set.
 	bool skip_current_node = has_refresh_hook && !pending_after_hook && !metadata.IsRefreshInProgress(view_name) &&
-	                         TrySkipEmptyRefresh(context, metadata, con, target, nullptr);
+	                         TrySkipEmptyRefresh(context, metadata, con, target, nullptr, attachment);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
 			require_source_leases();
@@ -1890,9 +1898,10 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		if (staged_after_hook) {
 			mark_after_hook(true);
 		}
-		if (hook_mode != "replace" && !RefreshViewSerialized(context, target, !has_refresh_hook || pending_after_hook,
-		                                                     !staged_after_hook && hook_mode == "after" ? hook_sql : "",
-		                                                     !has_refresh_hook && context.transaction.IsAutoCommit())) {
+		if (hook_mode != "replace" &&
+		    !RefreshViewSerialized(context, target, !has_refresh_hook || pending_after_hook,
+		                           !staged_after_hook && hook_mode == "after" ? hook_sql : "",
+		                           !has_refresh_hook && context.transaction.IsAutoCommit(), attachment)) {
 			// A source view was interrupted after the check above. The refresh did not run, so no after-hook
 			// is owed for it; one still pending from an earlier refresh stays pending.
 			if (staged_after_hook) {

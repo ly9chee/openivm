@@ -756,3 +756,58 @@ SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), CO
   UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
 ----
 0
+
+# The other lake is attached before the refresh pins its sources. It is a copy of this lake from before a source
+# insert, with later snapshots that change no source, so the refresh would find no pending changes there and move
+# the watermarks past the insert. It stops instead.
+statement ok
+ATTACH '__TEST_DIR__/publication_swap_d.ducklake' AS swap_d_metadata;
+COPY FROM DATABASE __ducklake_metadata_swap TO swap_d_metadata;
+DETACH swap_d_metadata;
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_d.ducklake' AS swap_d (DATA_PATH '__TEST_DIR__/publication_swap_files');
+INSERT INTO swap_d.other VALUES (1);
+INSERT INTO swap_d.other VALUES (2);
+CREATE TABLE swap_d_snapshot AS SELECT max(snapshot_id) AS id FROM swap_d.snapshots();
+DETACH swap_d;
+
+statement ok
+INSERT INTO swap.src VALUES (204, 0, 1000);
+
+query I
+SELECT (SELECT id FROM swap_d_snapshot) > (SELECT max(snapshot_id) FROM swap.snapshots());
+----
+true
+
+statement ok
+SET openivm_test_concurrent_sql = 'DETACH swap; ATTACH ''ducklake:__TEST_DIR__/publication_swap_d.ducklake'' AS swap (DATA_PATH ''__TEST_DIR__/publication_swap_files'')';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_pin';
+
+statement error
+PRAGMA refresh('swap.totals');
+----
+was detached or attached again
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+statement ok
+DETACH swap;
+
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_a.ducklake' AS swap (DATA_PATH '__TEST_DIR__/publication_swap_files');
+
+statement ok
+PRAGMA refresh('swap.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
