@@ -10,11 +10,11 @@
 namespace duckdb {
 
 // A refresh, CREATE MATERIALIZED VIEW and snapshot expiry read and write the databases their catalogs name in
-// several transactions, on several connections. Another connection could detach such a name and attach another
-// database under it in between, so that a later step reads, writes or cleans up in that other database. While an
-// operation uses an attachment, DETACH of it and ATTACH OR REPLACE of its name are refused; an operation does not
-// start to use an attachment that is being detached. Neither waits for the other. An attachment is its id, which
-// this database never reuses.
+// several transactions, on several connections. Another connection could detach or rename such a database and attach
+// another one under its name in between, so that a later step reads, writes or cleans up in that other database.
+// While an operation uses an attachment, a statement that would take it away from its name (DETACH, ATTACH OR REPLACE,
+// ALTER DATABASE ... RENAME) is refused when it executes; an operation does not start to use a name such a statement
+// is executing on. Neither waits for the other. An attachment is its id, which this database never reuses.
 class AttachmentUseRegistry : public ObjectCacheEntry {
 public:
 	static string ObjectType() {
@@ -28,21 +28,22 @@ public:
 	}
 	static shared_ptr<AttachmentUseRegistry> Get(DatabaseInstance &db);
 
-	// Records that `operation` uses `attachment`, which `catalog` names. Throws when a statement is detaching
-	// that name.
-	void Acquire(idx_t attachment, const string &catalog, const string &operation);
+	// The attachment `catalog` names, read under the registry's lock; invalid when the name is not attached. Unless
+	// `expected` is given and the attachment is another one, records that `operation` uses it. Throws while a
+	// statement that detaches or renames `catalog` executes.
+	optional_idx Acquire(DatabaseInstance &db, const string &catalog, const string &operation,
+	                     optional_idx expected = optional_idx());
 	void Release(idx_t attachment, const string &operation);
-	// Throws when an operation uses `attachment`, which `catalog` names now and `statement` (DETACH or ATTACH OR
-	// REPLACE) would detach. Otherwise no operation starts to use an attachment under `catalog` until EndDetach: the
-	// statement detaches whatever the name holds when it executes.
-	void BeginDetach(optional_idx attachment, const string &catalog, const string &statement);
-	void EndDetach(const string &catalog);
+	// Throws when an operation uses the attachment one of `catalogs` names, which `statement` would take away from its
+	// name. Otherwise no operation starts to use these names until EndDetach.
+	void BeginDetach(DatabaseInstance &db, const vector<string> &catalogs, const string &statement);
+	void EndDetach(const vector<string> &catalogs);
 
 private:
 	mutex lock;
 	// The operations using each attachment, one entry per use.
 	unordered_map<idx_t, vector<string>> users;
-	// The number of statements detaching each name.
+	// The number of executing statements detaching or renaming each name.
 	case_insensitive_map_t<idx_t> detaching;
 };
 
@@ -50,7 +51,7 @@ private:
 class AttachmentUse {
 public:
 	// `operation` completes "OpenIVM is using it to ...", for instance "refresh materialized view 'dl.sales'".
-	AttachmentUse(DatabaseInstance &db, string operation);
+	AttachmentUse(DatabaseInstance &db_p, string operation_p);
 	~AttachmentUse();
 	AttachmentUse(const AttachmentUse &) = delete;
 	AttachmentUse &operator=(const AttachmentUse &) = delete;
@@ -74,13 +75,13 @@ private:
 	vector<pair<string, idx_t>> attachments;
 };
 
-// Uses that last until the end of the current query, as CREATE MATERIALIZED VIEW and snapshot expiry span the
-// planning and the execution of their statement. Also ends the DETACH marks of the query's statements.
+// Uses that last until the end of the current query: CREATE MATERIALIZED VIEW and snapshot expiry span the planning
+// and the execution of their statement, and a refresh in an explicit transaction runs the program it returns in the
+// same query.
 class QueryAttachmentUses : public ClientContextState {
 public:
 	static QueryAttachmentUses &Get(ClientContext &context);
 	static optional_ptr<QueryAttachmentUses> TryGet(ClientContext &context);
-	~QueryAttachmentUses() override;
 
 	// A new use by `operation` until the end of this query.
 	AttachmentUse &Use(ClientContext &context, const string &operation);
@@ -90,14 +91,12 @@ public:
 	bool Unchanged() const;
 	void QueryEnd() override;
 
-	// Refuses a DETACH or ATTACH OR REPLACE statement bound in this query that would detach an attachment in use, and
-	// otherwise keeps operations off that attachment until the end of the query (post-bind hook).
+	// Post-bind hook: makes DETACH, ATTACH OR REPLACE and ALTER DATABASE ... RENAME check, when they execute, that no
+	// operation uses the attachment they would take away from its name (see AttachmentUseRegistry).
 	static void GuardDetach(PlannerExtensionInput &input, BoundStatement &statement);
 
 private:
 	vector<unique_ptr<AttachmentUse>> uses;
-	shared_ptr<AttachmentUseRegistry> registry;
-	vector<string> detaching;
 };
 
 } // namespace duckdb

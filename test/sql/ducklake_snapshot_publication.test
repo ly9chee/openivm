@@ -706,6 +706,25 @@ SELECT * FROM swap_mismatches() WHERE n <> 0 AND mv <> 'native_over_swap';
 statement ok
 RESET openivm_test_fail_point;
 
+# Renaming the lake (ALTER DATABASE ... SET ALIAS) is refused the same way.
+statement ok
+SET openivm_test_concurrent_sql = 'ALTER DATABASE swap SET ALIAS TO swap_saved';
+SET openivm_test_concurrent_sql_error = 'Cannot rename ''swap'': OpenIVM is using it to refresh materialized view ''swap.totals''';
+INSERT INTO swap.src VALUES (305, 0, 1000);
+SET openivm_test_fail_point = 'concurrent_commit_before_publication';
+
+statement ok
+PRAGMA refresh('swap.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM swap.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM swap.src GROUP BY k EXCEPT ALL SELECT * FROM swap.totals));
+----
+0
+
+statement ok
+RESET openivm_test_fail_point;
+
 # A native view over a source in the lake: the refresh uses the source's lake too. Without the refusal, an empty
 # delta probe in lake B would have moved the watermark past the insert into A.
 statement ok
@@ -742,10 +761,23 @@ statement ok
 SET openivm_test_concurrent_sql_error = 'Cannot DETACH ''swap'': OpenIVM is using it to replace materialized view ''swap.sales''';
 
 statement ok
+CREATE OR REPLACE MATERIALIZED VIEW swap.sales AS SELECT k, COUNT(*) AS c FROM swap.src GROUP BY k;
+
+# Renaming the lake away and another one to its name, before the program runs, is refused too.
+statement ok
+ATTACH 'ducklake:__TEST_DIR__/publication_swap_b.ducklake' AS swap_standby (DATA_PATH '__TEST_DIR__/publication_swap_files');
+SET openivm_test_concurrent_sql = 'ALTER DATABASE swap SET ALIAS TO swap_saved; ALTER DATABASE swap_standby SET ALIAS TO swap';
+SET openivm_test_concurrent_sql_error = 'Cannot rename ''swap'': OpenIVM is using it to replace materialized view ''swap.sales''';
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
 CREATE OR REPLACE MATERIALIZED VIEW swap.sales AS SELECT k, COUNT(*) AS c, MAX(v) AS m FROM swap.src GROUP BY k;
 
 statement ok
 RESET openivm_test_fail_point;
+
+statement ok
+DETACH swap_standby;
 
 statement ok
 INSERT INTO swap.src VALUES (303, 0, 5000);
@@ -765,7 +797,32 @@ RESET openivm_test_concurrent_sql;
 statement ok
 RESET openivm_test_concurrent_sql_error;
 
-# Once the refreshes have ended, DETACH works again; also after a refresh that failed.
+# A refresh in an explicit transaction runs its program in the PRAGMA's query, which holds the lakes it reads: a
+# before-hook that detaches the source's lake is refused.
+statement ok
+INSERT INTO openivm_refresh_hooks VALUES ('__openivm_mv_6d656d6f7279_6d61696e_6e61746976655f6f7665725f73776170_', 'DETACH swap', 'before');
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('native_over_swap');
+----
+Cannot DETACH 'swap': OpenIVM is using it to refresh materialized view 'native_over_swap'
+
+statement ok
+ROLLBACK;
+
+statement ok
+DELETE FROM openivm_refresh_hooks WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_6e61746976655f6f7665725f73776170_';
+
+# Once the refreshes have ended, renaming and DETACH work again; DETACH also after a refresh that failed.
+statement ok
+ALTER DATABASE swap SET ALIAS TO swap_renamed;
+
+statement ok
+ALTER DATABASE swap_renamed SET ALIAS TO swap;
+
 statement ok
 DETACH swap;
 

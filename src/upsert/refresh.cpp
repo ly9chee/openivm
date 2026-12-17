@@ -2587,6 +2587,10 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	}
 	RefreshMetadata metadata(metadata_con);
 	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
+	// The returned program runs in this query, after this expansion: DETACH of the catalogs it reads is refused until
+	// the query ends.
+	auto &program_uses = QueryAttachmentUses::Get(context).Use(context, RefreshOperation(parameters, pipeline));
+	program_uses.Add(SqlUtils::CurrentDatabase(metadata_con));
 
 	// Switch to each view's collation and TimeZone as its statements execute: a hook or concurrent SET GLOBAL may
 	// have moved them.
@@ -2614,7 +2618,14 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		auto &node = entry.view_name;
 		// The program reads each source at the caller's snapshot, like the pin of an autocommit refresh. The record
 		// also serves the program's compilation: nothing writes the metadata before it.
-		auto view_record = RefreshMetadata(metadata_con).LoadView(node);
+		RefreshMetadata node_metadata(metadata_con);
+		auto view_record = node_metadata.LoadView(node);
+		program_uses.Add(entry.view_catalog_name);
+		if (view_record) {
+			for (auto &source : node_metadata.GetDeltaSources(node, entry.view_catalog_name, entry.view_schema_name)) {
+				program_uses.Add(source.catalog_name);
+			}
+		}
 		if (view_record && DeferToInterruptedSources(
 		                       context, metadata_con, SourceViews(*view_record, entry.view_catalog_name),
 		                       openivm::VIEWS_TABLE, DisplayViewName(metadata, entry.view_schema_name, node), &entry)) {

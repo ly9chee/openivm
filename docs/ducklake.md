@@ -341,8 +341,12 @@ HAVING and ordered/limited publication keep the physical-table path. CREATE OR
 REPLACE keeps the mode of the view it replaces, and creates a new view in the
 mode `openivm_snapshot_publication` selects; it is not supported for a
 snapshot-published view with dependent views, or to give one a HAVING or
-ORDER BY/LIMIT publication (use DROP and CREATE). Snapshot-published views keep
-their refresh strategy instead of being reclassified. Snapshot advancement is
+ORDER BY/LIMIT publication (use DROP and CREATE). A replacement swaps the
+view's tables and publication before it commits the new metadata in one
+transaction. If it stops in between, the view keeps its previous definition and is
+marked, and the next refresh recomputes it; run the CREATE OR REPLACE again.
+Snapshot-published views keep their refresh strategy instead of being
+reclassified. Snapshot advancement is
 performed by the native refresh executor; exported refresh SQL alone does not
 perform publication, and Spark does not use snapshot publication.
 
@@ -362,16 +366,18 @@ refused, from any connection:
 Catalog Error: Cannot DETACH 'dl': OpenIVM is using it to refresh materialized view 'dl.sales'. Retry after that has finished.
 ```
 
-`ATTACH OR REPLACE` under such a name is refused the same way; a plain `ATTACH`
-cannot take the name while the database is attached. A refresh holds its
-attachments until it ends, cascade and hooks included, whether it succeeds or
-fails, and a CREATE or expiry until its statement ends. Neither side waits: retry
-the `DETACH` once the refresh has finished. A refresh or CREATE that starts while
-a `DETACH` of one of its catalogs is running fails with an error naming the
-catalog; retry it after the `DETACH`. The refresh daemon's background refreshes
-count too, so a `DETACH` can be refused while the daemon refreshes a view of that
-lake. Only `DETACH` and `ATTACH OR REPLACE` statements are checked: an extension
-that detaches a database through DuckDB's C++ API is not.
+`ATTACH OR REPLACE` under such a name and `ALTER DATABASE ... SET ALIAS` of such a
+database are refused the same way; a plain `ATTACH` cannot take the name while the
+database is attached. The check runs when the statement executes, so a prepared
+`DETACH` is checked each time it runs. A refresh holds its attachments until it
+ends, cascade and hooks included, whether it succeeds or fails; a refresh inside
+`BEGIN ... COMMIT`, a CREATE and an expiry hold theirs until their statement ends.
+Neither side waits: retry the `DETACH` once the refresh has finished. A refresh or
+CREATE that starts while a `DETACH`, `ATTACH OR REPLACE` or rename of one of its
+catalogs runs fails with an error naming the catalog; retry it afterwards. The
+refresh daemon's background refreshes count too, so a `DETACH` can be refused
+while the daemon refreshes a view of that lake. Only these statements are checked:
+an extension that detaches or renames a database through DuckDB's C++ API is not.
 
 ## Limitations
 

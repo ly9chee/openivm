@@ -454,12 +454,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    parse_data_ref.is_replace && !target_is_ducklake &&
 	    SharesNativePublicationStorage(context, internal_target_catalog, internal_target_schema, view_name);
 	string qvn = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
-	bool staged_cross_catalog_replace = target_is_ducklake && parse_data_ref.is_replace;
+	// CREATE OR REPLACE of a name that holds no materialized view yet creates one as CREATE does, with its cleanup.
+	bool staged_cross_catalog_replace = target_is_ducklake && replaces_view;
 	auto replaced_auxiliary_tables =
 	    parse_data_ref.is_replace ? metadata.GetAuxiliaryTables(view_name) : vector<string>();
 	auto replaced_sources = parse_data_ref.is_replace
 	                            ? metadata.GetDeltaSources(view_name, view_target_catalog, view_target_schema)
 	                            : vector<RefreshMetadata::DeltaSource>();
+	// The program drops the delta tables of sources the replacement no longer reads, by name.
+	for (auto &source : replaced_sources) {
+		attachment_use.Add(source.catalog_name);
+	}
 	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
 	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
 	auto finish_reclassification = [&](const string &assignments = "", bool stays_full = false) {
@@ -1923,7 +1928,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	const bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
 	                                      (view_catalog_prefix.empty() || view_target_catalog == default_db);
-	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
+	const bool batch_ducklake_creation = target_is_ducklake && !replaces_view;
 	// The initial load, auxiliary state included, reads every source in one transaction, and the DuckLake snapshots
 	// that transaction reads become the sources' watermarks (create_mv_snapshot_metadata): a write committed after
 	// them is pending for the first refresh. A batched DuckLake creation keeps the transaction open until its
@@ -2267,7 +2272,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
-		} else if (replaces_view) {
+		} else {
 			// The replacement changes the view's tables and publication before its metadata, watermarks included,
 			// is rewritten. Mark the view first, durably: if the program stops in between, the next refresh
 			// recomputes the view from the definition its metadata still holds instead of applying source changes
@@ -2433,7 +2438,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			              " AS SELECT *, 1::INTEGER AS openivm_multiplicity, " + string(openivm::UTC_NOW_SQL) +
 			              " AS openivm_timestamp FROM " + published + " LIMIT 0");
 		}
-		if (parse_data_ref.is_replace && !snapshot_publication) {
+		if (parse_data_ref.is_replace && !snapshot_publication && (!target_is_ducklake || replaces_view)) {
 			ddl.push_back(BuildPublishViewSQL(
 			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
 			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,
@@ -2599,17 +2604,23 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back("use " + default_catalog_schema);
 	}
 
-	for (auto point : {"concurrent_commit_before_create_watermarks", "create_interrupted_before_watermarks"}) {
+	// Test-only points of a staged program (OPENIVM_DDL_TEST_POINT_PREFIX).
+	auto add_test_point = [&](const char *point) {
 		if (!caller_transactional_ddl && MetadataLocator::TestPoint(context, point)) {
 			ddl.push_back(string(OPENIVM_DDL_TEST_POINT_PREFIX) + point);
 		}
-	}
+	};
+	add_test_point("concurrent_commit_before_create_watermarks");
+	add_test_point("create_interrupted_before_watermarks");
 	// Record source-table metadata only after physical MV objects exist. If a later
 	// DuckLake publish fails, the DDL executor removes these rows before the retry.
 	add_profile_marker("create_mv_source_metadata", "rows=" + to_string(source_metadata_ddl.size()));
-	if (batch_ducklake_creation) {
-		// Physical objects are committed; register their native metadata atomically
-		// without paying a separate durable commit for every row and watermark.
+	// A DuckLake view's physical objects are committed; register their native metadata atomically, without a
+	// separate durable commit for every row and watermark. A replacement's sources, watermarks, definition and
+	// auxiliary metadata thus change together: a program that stops before the commit leaves the replaced view's
+	// metadata, marked for recompute.
+	const bool metadata_in_transaction = target_is_ducklake;
+	if (metadata_in_transaction) {
 		ddl.push_back("BEGIN TRANSACTION");
 	}
 	if (staged_cross_catalog_replace) {
@@ -2644,7 +2655,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// (e.g. the file DB) which doesn't have `current_snapshot()`.
 		auto load_snapshot = load_snapshot_variables.find(entry.first);
 		auto snapshot_sql = load_snapshot != load_snapshot_variables.end()
-		                        ? "getvariable('" + load_snapshot->second + "')"
+		                        ? "system.main.getvariable('" + load_snapshot->second + "')"
 		                        : "(SELECT id FROM " + SqlUtils::QuoteIdentifier(entry.first) + ".current_snapshot())";
 		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = " + snapshot_sql +
 		              " WHERE view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) +
@@ -2662,6 +2673,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Snapshot physical placements before deleting old ownership. Retained sources
 	// still use the same delta; removed sources can be dropped only when no other
 	// view in any metadata catalog owns them. The mutation gate protects this check.
+	vector<string> source_cleanup_ddl;
 	for (auto &old_source : replaced_sources) {
 		bool retained = false;
 		for (auto &source_entry : source_table_info) {
@@ -2691,13 +2703,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// external orphan only after publication commits; rollback discards it.
 			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(old_source);
 		} else {
-			ddl.push_back(cleanup);
+			source_cleanup_ddl.push_back(std::move(cleanup));
 		}
 	}
-	if (batch_ducklake_creation) {
+	if (metadata_in_transaction) {
+		add_test_point("create_interrupted_before_metadata_commit");
 		add_profile_marker("create_mv_metadata_commit");
 		ddl.push_back("COMMIT");
 	}
+	// Source catalogs are other databases than the metadata's: drop unused deltas after its commit.
+	ddl.insert(ddl.end(), source_cleanup_ddl.begin(), source_cleanup_ddl.end());
 	add_cleanup(SqlUtils::DeleteViewRowsSQL(openivm::MV_DEPS_TABLE, view_name, "child_view"));
 	add_cleanup(SqlUtils::DeleteViewRowsSQL(openivm::VIEWS_TABLE, view_name));
 

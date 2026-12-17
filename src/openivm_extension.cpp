@@ -133,7 +133,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "followed by a failing data statement, concurrent_commit_before_create between planning and running a "
 	     "CREATE MATERIALIZED VIEW program, or concurrent_commit_before_create_watermarks after a staged CREATE "
 	     "MATERIALIZED VIEW program loaded and published the view and before it records its source watermarks; "
-	     "create_interrupted_before_watermarks fails the program at that point)",
+	     "create_interrupted_before_watermarks fails the program at that point, and "
+	     "create_interrupted_before_metadata_commit fails it before it commits a DuckLake view's metadata)",
 	     LogicalType::VARCHAR, Value("")},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
