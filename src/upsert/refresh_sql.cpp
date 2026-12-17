@@ -299,6 +299,10 @@ string SparkPortableRefreshSQL(string sql) {
 }
 
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
+	if (&from == &to) {
+		// Planning in the caller's context: copying would turn its inherited database defaults into session values.
+		return;
+	}
 	// Per-call compile context (target dialect, compile_only, cascade hints) is
 	// carried by CompileFacts — see compile_facts.hpp. Only the remaining
 	// session-scoped planning settings, TimeZone and Calendar (which can be folded

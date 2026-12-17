@@ -646,3 +646,46 @@ b	3	1704067200
 g	1	1704067200
 g	2	1704067200
 g	3	1704067200
+
+# A refresh in the caller's transaction leaves a session that follows the database's TimeZone and Calendar
+# following them.
+statement ok
+RESET Calendar;
+
+statement ok
+RESET TimeZone;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cal VALUES (4, '2024-01-01 00:00:00');
+
+statement ok
+PRAGMA refresh('mv_cal_gregorian');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cal_gregorian EXCEPT ALL SELECT * FROM cal_utc)),
+       (SELECT count(*) FROM (SELECT * FROM cal_utc EXCEPT ALL SELECT * FROM mv_cal_gregorian));
+----
+0	0
+
+statement ok
+COMMIT;
+
+statement ok
+SET GLOBAL Calendar = 'buddhist';
+
+statement ok
+SET GLOBAL TimeZone = 'Asia/Tokyo';
+
+query TT
+SELECT current_setting('Calendar'), current_setting('TimeZone');
+----
+buddhist	Asia/Tokyo
+
+statement ok
+SET GLOBAL Calendar = 'gregorian';
+
+statement ok
+SET GLOBAL TimeZone = 'UTC';
