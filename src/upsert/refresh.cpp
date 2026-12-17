@@ -1651,14 +1651,17 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
 	string hook_mode;
-	// Hooks are user SQL under the caller's collation, re-pinned for each so one hook's SET reaches no other.
-	// A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
+	// Hooks are user SQL under the caller's collation and TimeZone, re-pinned for each so one hook's SET reaches no
+	// other. A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
 	// staged after-hook stays pending so the next refresh retries it.
 	auto run_hook = [&]() {
 		Value collation(Settings::Get<DefaultCollationSetting>(context));
+		auto time_zone = SessionTimeZone::Capture(context);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		time_zone.Restore(*con.context);
 		auto result = con.Query(hook_sql);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		time_zone.Restore(*con.context);
 		if (result->HasError()) {
 			throw InvalidInputException("%s-hook for '%s' failed: %s", hook_mode, display_name(), result->GetError());
 		}
