@@ -313,7 +313,8 @@ has been refreshed.
 `CALL ducklake_expire_snapshots(...)`, including the call `CHECKPOINT` makes with
 `expire_older_than`, keeps every snapshot a materialized view is pinned to: OpenIVM
 replaces the call's arguments with DuckLake's own selection minus the pinned
-snapshots, so expiry removes everything else it would have removed. File cleanup
+snapshots, so expiry removes everything else it would have removed. The snapshot a
+refresh has chosen for its next pin is kept too, before the view moves to it. File cleanup
 and compaction keep the files a retained snapshot reads. Each refresh moves the
 pin forward, so a retained snapshot is released by the next refresh and the
 expiry after it. An expiry OpenIVM cannot rewrite, such as a `SELECT` from

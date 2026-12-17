@@ -25,6 +25,8 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 string PublishedViewName(const string &view_name) {
@@ -73,6 +75,51 @@ static int64_t SingleSnapshotId(Connection &con, const string &sql, const string
 	return result->Collection().GetValue(0, 0).GetValue<int64_t>();
 }
 
+bool PublicationPins::TryReserve(const string &catalog, int64_t snapshot) {
+	lock_guard<mutex> guard(lock);
+	auto &pins = catalogs[catalog];
+	if (snapshot <= pins.expiring_through) {
+		return false;
+	}
+	pins.reserved.push_back(snapshot);
+	return true;
+}
+
+void PublicationPins::Release(const string &catalog, int64_t snapshot) {
+	lock_guard<mutex> guard(lock);
+	auto &reserved = catalogs[catalog].reserved;
+	auto position = std::find(reserved.begin(), reserved.end(), snapshot);
+	if (position != reserved.end()) {
+		reserved.erase(position);
+	}
+}
+
+vector<int64_t> PublicationPins::ReservedBeforeExpiry(const string &catalog, const vector<int64_t> &selection) {
+	lock_guard<mutex> guard(lock);
+	auto &pins = catalogs[catalog];
+	for (auto id : selection) {
+		pins.expiring_through = MaxValue<int64_t>(pins.expiring_through, id);
+	}
+	return pins.reserved;
+}
+
+PublicationPinReservation::~PublicationPinReservation() {
+	for (auto &entry : reserved) {
+		pins->Release(entry.first, entry.second);
+	}
+}
+
+bool PublicationPinReservation::TryReserve(DatabaseInstance &db, const string &catalog, int64_t snapshot) {
+	if (!pins) {
+		pins = db.GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
+	}
+	if (!pins->TryReserve(catalog, snapshot)) {
+		return false;
+	}
+	reserved.emplace_back(catalog, snapshot);
+	return true;
+}
+
 static constexpr const char *EXPIRE_SNAPSHOTS_FUNCTION = "ducklake_expire_snapshots";
 
 // DuckLake resolves its catalog argument as an identifier, so every spelling of it names the attached catalog
@@ -119,6 +166,20 @@ static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string 
 		AppendPinnedVersions(*con.context, views->Collection().GetValue(0, row).ToString(), pins);
 	}
 	return pins;
+}
+
+// The snapshots of `catalog` an expiry that selected `selection` must keep. Read the reservations before the
+// committed views: a publication releases its reservation once its view has committed, so one that is in
+// neither read chose its snapshot after the reservations were read, and that snapshot is not in `selection`.
+static unordered_set<int64_t> RetainedPublicationSnapshots(Connection &con, const string &catalog,
+                                                           const vector<int64_t> &selection) {
+	auto pins = con.context->db->GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
+	auto reserved = pins->ReservedBeforeExpiry(catalog, selection);
+	unordered_set<int64_t> retained(reserved.begin(), reserved.end());
+	for (auto id : PinnedPublicationSnapshots(con, catalog)) {
+		retained.insert(id);
+	}
+	return retained;
 }
 
 // The snapshot ids a dry run of `call` (ducklake_expire_snapshots with dry_run => true) returns.
@@ -181,17 +242,15 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	}
 	auto call_prefix = string(EXPIRE_SNAPSHOTS_FUNCTION) + "(" + Value(catalog).ToSQLString();
 	// DuckLake selects the snapshots itself; expire its selection minus the pinned ones. Read the pins after
-	// the selection: a publication pins the newest snapshot committed from this database when it is built,
-	// which a selection made earlier excludes, since DuckLake never expires the newest snapshot. So a pin
-	// published after this read is never in the selection, and one published before it is read here. Waiting
-	// on the mutation gate instead could deadlock a CHECKPOINT run inside a transaction that refreshed.
+	// the selection: a publication that chooses its snapshot after this read does not choose one from the
+	// selection, and one that chose it before is read here, from its reservation or its committed view.
+	// Waiting on the mutation gate instead could deadlock a CHECKPOINT run inside a transaction that refreshed.
 	Connection con(*input.context.db);
 	// DuckLake converts the evaluated arguments to its parameter types in the dry run. A cutoff without a
 	// zone must be a time in the caller's zone there, as it is when DuckLake binds the call itself.
 	SqlUtils::CopySessionSetting(input.context, *con.context, "TimeZone");
 	auto selection = ExpiredSnapshotIds(con, call_prefix + named_arguments + ", dry_run => true)");
-	auto pins = PinnedPublicationSnapshots(con, catalog);
-	unordered_set<int64_t> pinned(pins.begin(), pins.end());
+	auto pinned = RetainedPublicationSnapshots(con, catalog, selection);
 	vector<Value> retained_selection;
 	for (auto id : selection) {
 		if (!pinned.count(id)) {
@@ -251,8 +310,7 @@ static void VerifyPlanRetainsPublications(ClientContext &context, LogicalOperato
 	if (selection.empty()) {
 		return;
 	}
-	auto pins = PinnedPublicationSnapshots(con, catalog);
-	unordered_set<int64_t> pinned(pins.begin(), pins.end());
+	auto pinned = RetainedPublicationSnapshots(con, catalog, selection);
 	for (auto id : selection) {
 		if (pinned.count(id)) {
 			throw CatalogException("%s would expire snapshot %lld of DuckLake catalog '%s', which an OpenIVM "
@@ -270,16 +328,32 @@ void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatemen
 }
 
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
-                                   const string &data_table, const string &query) {
+                                   const string &data_table, const string &query,
+                                   PublicationPinReservation &reservation) {
 	// The newest snapshot committed to the catalog from this database: the refresh's own commit, or a later
 	// one in which its maintenance table is unchanged, since refreshes of one view are serialized. An empty
 	// refresh can have no commit of its own; its maintenance is unchanged.
 	auto quoted_catalog = SqlUtils::QuoteIdentifier(catalog);
-	auto snapshot =
-	    SingleSnapshotId(con,
-	                     "SELECT COALESCE((SELECT id FROM " + quoted_catalog +
-	                         ".last_committed_snapshot()), (SELECT id FROM " + quoted_catalog + ".current_snapshot()))",
-	                     "the committed snapshot for publication '" + published + "'");
+	auto current_snapshot = "(SELECT id FROM " + quoted_catalog + ".current_snapshot())";
+	auto what = "the committed snapshot for publication '" + published + "'";
+	auto snapshot = SingleSnapshotId(con,
+	                                 "SELECT COALESCE((SELECT id FROM " + quoted_catalog +
+	                                     ".last_committed_snapshot()), " + current_snapshot + ")",
+	                                 what);
+	while (!reservation.TryReserve(*con.context->db, catalog, snapshot)) {
+		// An expiry selected snapshots through this one while it was not pinned yet, and may still remove it.
+		// The snapshot current now holds the same maintenance table, and no expiry has selected it: DuckLake
+		// never selects the newest snapshot.
+		auto newest = SingleSnapshotId(con, "SELECT " + current_snapshot, what);
+		if (newest <= snapshot) {
+			throw CatalogException("Could not publish '%s': snapshot %lld of DuckLake catalog '%s' is being "
+			                       "expired and this transaction reads no later one. Retry the statement.",
+			                       published, snapshot, catalog);
+		}
+		OPENIVM_DEBUG_PRINT("[PUBLISH] Snapshot %s is expiring; pinning %s to snapshot %s\n",
+		                    to_string(snapshot).c_str(), published.c_str(), to_string(newest).c_str());
+		snapshot = newest;
+	}
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Pinning %s to committed maintenance snapshot\n", published.c_str());
 	return PinnedPublicationSQL(published, data_table, query, snapshot);
 }

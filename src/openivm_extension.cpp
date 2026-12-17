@@ -124,9 +124,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "data statement (data_statement_error), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
 	     "(concurrent_commit_before_pin before a refresh pins its DuckLake sources, concurrent_commit_before_data, "
-	     "concurrent_commit_after_data, concurrent_commit_then_data_error after the "
-	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
-	     "planning and running a CREATE MATERIALIZED VIEW program)",
+	     "concurrent_commit_after_data, concurrent_commit_before_publication between choosing a publication snapshot "
+	     "and committing the view pinned to it, concurrent_commit_then_data_error after the interruption marker, "
+	     "followed by a failing data statement, or concurrent_commit_before_create between planning and running a "
+	     "CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "

@@ -433,6 +433,9 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 		throw CatalogException("Failed to configure OpenIVM DDL connection: " + depth_result->GetError());
 	}
 	vector<string> cleanup_ddl;
+	// The program may commit a publication view after later statements: expiry keeps its snapshot until the
+	// program has ended.
+	PublicationPinReservation publication_pins;
 	// The program to archive, as compiled, and the SQL each executor operation ran.
 	vector<string> archive_statements;
 	unordered_map<string, string> executed_operations;
@@ -550,7 +553,8 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 				fail_ddl("malformed snapshot-publication payload");
 			}
 			try {
-				auto publication_sql = BuildSnapshotPublicationSQL(*conn, fields[0], fields[1], fields[2], fields[3]);
+				auto publication_sql =
+				    BuildSnapshotPublicationSQL(*conn, fields[0], fields[1], fields[2], fields[3], publication_pins);
 				executed_operations[q] = publication_sql;
 				pending_ddl.push_back(std::move(publication_sql));
 			} catch (std::exception &ex) {

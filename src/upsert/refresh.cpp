@@ -1256,12 +1256,15 @@ static bool RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 				throw CatalogException("Could not read snapshot publication query for '%s'", vn);
 			}
 			auto prefix = SqlUtils::QualifiedPrefix(view_catalog_name, internal_schema_name);
+			// Expiry keeps the chosen snapshot until the view pinned to it has committed.
+			PublicationPinReservation pin_reservation;
 			publish_sql = BuildSnapshotPublicationSQL(
 			    exec_con, view_catalog_name, prefix + SqlUtils::QuoteIdentifier(PublishedViewName(vn)),
 			    prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(vn)),
-			    publication->Collection().GetValue(0, 0).ToString());
+			    publication->Collection().GetValue(0, 0).ToString(), pin_reservation);
 			set_archived_program();
 			data_may_be_committed = true;
+			InjectConcurrentCommit(context, "concurrent_commit_before_publication", attempt);
 			SqlUtils::QueryOrThrow(exec_con, publish_sql, "Could not advance snapshot publication for '%s': %s", vn);
 			profiler.AddStep("publish_snapshot", publication_start, "no physical publication copy");
 		}

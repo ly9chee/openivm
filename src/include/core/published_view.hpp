@@ -3,7 +3,10 @@
 #include "core/metadata_location.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include "sql_dialect.hpp"
 
 namespace duckdb {
@@ -21,8 +24,61 @@ bool IsSnapshotPublication(ClientContext &context, const string &catalog, const 
                            const string &view_name);
 bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
                                     const string &view_name);
+
+// Coordinates snapshot publication with snapshot expiry in one database. A publication chooses its snapshot
+// before the view pinned to it commits, and an expiry selects snapshots before it removes them, so neither
+// can read the other's choice from the catalog.
+class PublicationPins : public ObjectCacheEntry {
+public:
+	static string ObjectType() {
+		return "openivm_publication_pins";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(); // Reservations must never be evicted.
+	}
+
+	// Reserves `snapshot` of `catalog` for a publication. Fails when an expiry has selected that snapshot or
+	// a later one: it may remove the snapshot after this call.
+	bool TryReserve(const string &catalog, int64_t snapshot);
+	void Release(const string &catalog, int64_t snapshot);
+	// The reserved snapshots of `catalog`, for an expiry that selected `selection`. A snapshot reserved after
+	// this call is not in `selection`.
+	vector<int64_t> ReservedBeforeExpiry(const string &catalog, const vector<int64_t> &selection);
+
+private:
+	struct CatalogPins {
+		vector<int64_t> reserved;
+		// The newest snapshot an expiry has selected.
+		int64_t expiring_through = -1;
+	};
+	mutex lock;
+	case_insensitive_map_t<CatalogPins> catalogs;
+};
+
+// Keeps the snapshots chosen for publications out of snapshot expiry while it lives. Destroy it after the
+// views pinned to them have committed, when expiry reads the pins from the catalog, or have failed to.
+class PublicationPinReservation {
+public:
+	PublicationPinReservation() = default;
+	~PublicationPinReservation();
+	PublicationPinReservation(const PublicationPinReservation &) = delete;
+	PublicationPinReservation &operator=(const PublicationPinReservation &) = delete;
+
+	bool TryReserve(DatabaseInstance &db, const string &catalog, int64_t snapshot);
+
+private:
+	shared_ptr<PublicationPins> pins;
+	vector<pair<string, int64_t>> reserved;
+};
+
+// The statement that pins `published` to a snapshot holding the committed maintenance table. `reservation`
+// protects that snapshot from expiry until the statement has committed.
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
-                                   const string &data_table, const string &query);
+                                   const string &data_table, const string &query,
+                                   PublicationPinReservation &reservation);
 string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns = {},

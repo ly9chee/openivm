@@ -105,3 +105,99 @@ query II
 SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
 ----
 4950	4950
+
+# A refresh chooses the snapshot to publish before the view pinned to it commits. Another client that writes
+# and expires in between must keep that snapshot, which is neither the newest nor pinned by a committed view.
+statement ok
+CREATE VIEW totals_pin AS
+SELECT regexp_extract(sql, 'AT \(VERSION => (\d+)\)', 1)::BIGINT AS pin FROM duckdb_views()
+WHERE database_name='dl' AND schema_name='main' AND starts_with(view_name, 'openivm_visible_');
+
+statement ok
+INSERT INTO dl.src VALUES (200, 1, 1000);
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k)
+UNION ALL (SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+statement ok
+INSERT INTO dl.src VALUES (201, 2, 1000);
+
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.other VALUES (5); CREATE OR REPLACE TABLE concurrent_write AS SELECT id FROM dl.current_snapshot(); CALL ducklake_expire_snapshots(''dl'', older_than => now())';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_publication';
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k)
+UNION ALL (SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+# The view is pinned to the snapshot chosen before the concurrent write, and that snapshot survived the expiry.
+query I
+SELECT pin < (SELECT id FROM concurrent_write) FROM totals_pin;
+----
+true
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query I
+SELECT SUM(s) FROM dl.totals;
+----
+6950
+
+# The reservation ended with the refresh: the next refresh moves the pin, and expiry then removes that snapshot.
+statement ok
+CREATE TABLE released_pin AS SELECT pin FROM totals_pin;
+
+statement ok
+INSERT INTO dl.src VALUES (202, 3, 1000);
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k)
+UNION ALL (SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+statement ok
+INSERT INTO dl.other VALUES (6);
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => now());
+
+query I
+SELECT count(*) FROM dl.snapshots() WHERE snapshot_id = (SELECT pin FROM released_pin);
+----
+0
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query II
+SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
+----
+4950	7950
