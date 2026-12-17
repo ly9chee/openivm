@@ -11,7 +11,11 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
@@ -75,6 +79,31 @@ static string AttachedCatalogName(ClientContext &context, const string &name) {
 	return catalog ? catalog->GetName().GetIdentifierName() : name;
 }
 
+// The DuckLake versions the scans of a publication view read. They come from the parsed definition: its text
+// can spell a pin without containing one, for instance in a quoted schema name.
+static void AppendPinnedVersions(ClientContext &context, const string &view_sql, vector<int64_t> &pins) {
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
+	parser.ParseQuery(view_sql);
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT ||
+	    parser.statements[0]->Cast<CreateStatement>().info->type != CatalogType::VIEW_ENTRY) {
+		throw CatalogException("Could not read the snapshot a publication pins from its definition: %s", view_sql);
+	}
+	auto &view = parser.statements[0]->Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+	SqlUtils::VisitSourceReferences(*view.query, [&](BaseTableRef &ref) {
+		if (!ref.at_clause || !StringUtil::CIEquals(ref.at_clause->Unit().GetIdentifierName(), "version")) {
+			return;
+		}
+		auto &version = *ref.at_clause->Expression();
+		if (version.GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return;
+		}
+		auto snapshot = version.Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (snapshot.type().IsIntegral()) {
+			pins.push_back(snapshot.GetValue<int64_t>());
+		}
+	});
+}
+
 // The snapshots that OpenIVM publication views in `catalog` read, as committed now.
 static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string &catalog) {
 	auto views = SqlUtils::QueryOrThrow(
@@ -82,14 +111,9 @@ static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string 
 	    "SELECT sql FROM duckdb_views() WHERE database_name = " + Value(catalog).ToSQLString() +
 	        " AND starts_with(view_name, " + Value(openivm::VISIBLE_TABLE_PREFIX).ToSQLString() + ")",
 	    "Could not read snapshot publications of '%s': %s", catalog);
-	static const string PIN = "AT (VERSION => ";
 	vector<int64_t> pins;
 	for (idx_t row = 0; row < views->RowCount(); row++) {
-		auto sql = views->Collection().GetValue(0, row).ToString();
-		for (auto position = sql.find(PIN); position != string::npos; position = sql.find(PIN, position + 1)) {
-			auto start = position + PIN.size();
-			pins.push_back(std::stoll(sql.substr(start, sql.find(')', start) - start)));
-		}
+		AppendPinnedVersions(*con.context, views->Collection().GetValue(0, row).ToString(), pins);
 	}
 	return pins;
 }
