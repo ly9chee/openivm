@@ -315,9 +315,12 @@ has been refreshed.
 replaces the call's arguments with DuckLake's own selection minus the pinned
 snapshots, so expiry removes everything else it would have removed. The snapshot a
 refresh has chosen for its next pin is kept too, before the view moves to it. File cleanup
-and compaction keep the files a retained snapshot reads. Each refresh moves the
-pin forward, so a retained snapshot is released by the next refresh and the
-expiry after it. Arguments that bind to constants, such as
+and compaction keep the files a retained snapshot reads. A refresh that publishes
+moves the pin forward, so a retained snapshot is released by the next refresh that
+republishes the view, and the expiry after it. A refresh that finds no source
+changes, for example after writes only to other tables of the lake, advances the
+view's watermarks without moving its pin, and the pinned snapshot is kept until
+a later refresh republishes. Arguments that bind to constants, such as
 `getvariable('expire_catalog')` or `now() - INTERVAL 1 DAY`, are evaluated
 for the rewrite. An expiry OpenIVM cannot rewrite, such as a `SELECT` from
 `ducklake_expire_snapshots` or a call with parameters (`$1`, `$name`), is refused
