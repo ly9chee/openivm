@@ -646,6 +646,40 @@ def ducklake_lease_scenario(binary: Path, dsn: str, root: Path):
             ), f"{point}: recovery lost or doubled changes in the downstream view"
             assert checker.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
             assert checker.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
+        # Another client interrupts the upstream view while a downstream refresh is starting: it marks the
+        # view and commits maintenance rows, then stops before publishing, all before the downstream refresh
+        # pins the lake. The pin then already holds the unpublished rows, so no later source check would
+        # notice them. The downstream refresh reads the shared marker after its pin and waits.
+        maintenance = client().value(
+            "SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' "
+            f"AND table_name = 'openivm_data___openivm_mv_{'lake'.encode().hex()}_{'main'.encode().hex()}_"
+            f"{'event_totals'.encode().hex()}_';"
+        )
+        interruption = (
+            f"UPDATE control.{schema}.openivm_views SET refresh_in_progress = true "
+            "WHERE view_sql_name = 'event_totals'; "
+            f"UPDATE lake.main.{maintenance} SET s = s + 5000, c = c + 1 WHERE k = 1"
+        )
+        racing = client()
+        racing.run(
+            "INSERT INTO lake.main.events VALUES (9000, 1, 5000);\n"
+            "CREATE OR REPLACE TABLE lake.main.before_refresh AS SELECT * FROM lake.main.event_totals;\n"
+        )
+        skipped = racing.run(
+            f"SET openivm_test_concurrent_sql = {sql_literal(interruption)};\n"
+            "SET openivm_test_fail_point = 'concurrent_commit_before_pin';\n"
+            f"PRAGMA refresh('{downstream}');\n"
+        )
+        assert "skipping refresh of 'main.event_big'" in skipped.stderr, skipped.stderr
+        assert (
+            racing.value(bag_difference(downstream, "SELECT * FROM lake.main.before_refresh WHERE s > 1000")) == "0"
+        ), "the downstream view consumed rows its upstream view had not published"
+        racing.run(f"PRAGMA refresh('{view}');\nPRAGMA refresh('{downstream}');\n")
+        assert racing.value(bag_difference(view, base)) == "0", "recovery lost or doubled changes"
+        assert (
+            racing.value(bag_difference(downstream, downstream_base)) == "0"
+        ), "the downstream view missed the rows its upstream view published on recovery"
+        assert racing.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
     finally:
         drop_schema(binary, dsn, schema)
 

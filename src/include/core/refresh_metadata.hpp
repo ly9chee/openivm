@@ -137,6 +137,8 @@ public:
 
 	// Check if the view uses MIN/MAX aggregates (requires group-recompute).
 	bool HasMinMax(const string &view_name);
+	// Whether a refresh of the view stopped after it may have changed the view's data. Always a live read.
+	bool IsRefreshInProgress(const string &view_name);
 
 	// Check if the view involves a LEFT/RIGHT JOIN.
 	bool HasLeftJoin(const string &view_name);

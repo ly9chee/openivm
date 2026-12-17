@@ -123,7 +123,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "before_data_commit, after_data_commit), plan preparation failure (refresh_cache_prepare_error), a failing "
 	     "data statement (data_statement_error), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
-	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
+	     "(concurrent_commit_before_pin before a refresh pins its DuckLake sources, concurrent_commit_before_data, "
+	     "concurrent_commit_after_data, concurrent_commit_then_data_error after the "
 	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
 	     "planning and running a CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},

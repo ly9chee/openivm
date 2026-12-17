@@ -304,8 +304,11 @@ hides maintenance columns, and uses the maintenance table's DuckLake change feed
 for chained consumers. A child's stored query resolves the parent's current
 publication, rather than retaining its first snapshot. While a parent's refresh
 is interrupted, for example after its maintenance commit and before it moved its
-pin, its children skip their refreshes with a warning; the parent's next refresh
-recovers, and the children then catch up.
+pin, its children skip their refreshes with a warning and run none of their
+refresh hooks; the parent's next refresh recovers, and the children then catch
+up. This holds for children in any catalog, in autocommit and inside a caller's
+transaction. `CREATE MATERIALIZED VIEW` over such a parent fails until the parent
+has been refreshed.
 
 `CALL ducklake_expire_snapshots(...)`, including the call `CHECKPOINT` makes with
 `expire_older_than`, keeps every snapshot a materialized view is pinned to: OpenIVM

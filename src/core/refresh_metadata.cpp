@@ -904,6 +904,10 @@ RefreshType RefreshMetadata::ParseViewType(const string &view_name, const Value 
 	return static_cast<RefreshType>(raw_type);
 }
 
+bool RefreshMetadata::IsRefreshInProgress(const string &view_name) {
+	return ReadViewBool(view_name, "refresh_in_progress");
+}
+
 bool RefreshMetadata::HasMinMax(const string &view_name) {
 	return ReadViewBool(view_name, "has_minmax");
 }
