@@ -875,6 +875,26 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (StringUtil::StartsWith(source.table_name, openivm::DATA_TABLE_PREFIX) &&
 		    IsSnapshotPublication(context, source.catalog_name, source.schema_name,
 		                          PublishedSourceViewName(source.table_name))) {
+			// The initial load reads the parent's publication, while this view's watermark is the lake's
+			// current snapshot. After an interrupted parent refresh those differ by maintenance changes the
+			// parent has not published, and its recovery would not repeat them for this view.
+			auto parent = PublishedSourceViewName(source.table_name);
+			Connection parent_con(*context.db);
+			// A source view registers with its own catalog, which can be another registry than this view's.
+			auto parent_location = StringUtil::CIEquals(source.catalog_name, internal_target_catalog)
+			                           ? metadata_location
+			                           : MetadataLocator::Resolve(context, parent_con, source.catalog_name);
+			auto interrupted =
+			    SqlUtils::QueryOrThrow(parent_con,
+			                           "SELECT 1 FROM " + parent_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
+			                               RefreshMetadata::ViewKeyPredicate(parent) + " AND refresh_in_progress",
+			                           "Cannot read the refresh state of the source of '%s': %s", sql_view_name);
+			if (interrupted->RowCount() != 0) {
+				throw CatalogException("Cannot create materialized view '%s': its source materialized view '%s' has an "
+				                       "interrupted refresh. Refresh '%s' first",
+				                       sql_view_name, RefreshMetadata::KeyDisplayName(parent),
+				                       RefreshMetadata::KeyDisplayName(parent));
+			}
 			view_query = SqlUtils::ReplaceTableReferences(
 			    view_query, entry.first,
 			    SqlUtils::FullName(source.catalog_name, source.schema_name,

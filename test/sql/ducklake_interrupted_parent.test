@@ -162,6 +162,12 @@ UNION ALL (SELECT * FROM published_before WHERE total > 100 EXCEPT ALL SELECT * 
 statement ok
 COMMIT;
 
+# A view created now would load the old publication under a watermark past the unpublished history.
+statement error
+CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
+----
+has an interrupted refresh
+
 # Recovery publishes the parent; every child then catches up exactly once.
 statement ok
 PRAGMA refresh('dl.region_totals');
@@ -214,6 +220,15 @@ UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HA
 
 statement ok
 COMMIT;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.late_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
+UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.late_regions));
+----
+0
 
 # ==========================================
 # A forced full refresh interrupted with no pending source rows. The automatic retry must not take the
