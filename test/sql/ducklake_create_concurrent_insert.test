@@ -1,0 +1,180 @@
+# name: test/sql/ducklake_create_concurrent_insert.test
+# description: A write committed to a DuckLake source after CREATE MATERIALIZED VIEW loaded it is pending for the first refresh
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository'; LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:{TEST_DIR}/create_concurrent_insert.ducklake' AS dl (DATA_PATH '{TEST_DIR}/create_concurrent_insert_files');
+CREATE TABLE dl.src(id INTEGER, k INTEGER, v INTEGER);
+INSERT INTO dl.src SELECT i, i % 5, i FROM range(100) t(i);
+
+# Another client inserts after the staged program loaded and published the view, before it records the sources'
+# watermarks. The watermarks are the snapshots the load read, so the first refresh applies the insert.
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.src VALUES (1000, 1, 1000)';
+SET openivm_test_fail_point = 'concurrent_commit_before_create_watermarks';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k;
+
+# The auxiliary state of a COUNT(DISTINCT) is loaded in the same transaction as the view's rows.
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.src VALUES (1001, 2, 1001)';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.distinct_values AS SELECT k, COUNT(DISTINCT v % 7) AS d FROM dl.src GROUP BY k;
+
+statement ok
+RESET openivm_test_fail_point;
+
+# The published views hold the rows the load read, without the inserts.
+query II
+SELECT (SELECT SUM(c) FROM dl.totals), (SELECT count(*) FROM dl.src);
+----
+100	102
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+statement ok
+PRAGMA refresh('dl.distinct_values');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.distinct_values EXCEPT ALL SELECT k, COUNT(DISTINCT v % 7) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, COUNT(DISTINCT v % 7) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.distinct_values));
+----
+0
+
+# CREATE OR REPLACE stages the replacement in its own transaction, and records the snapshot that transaction read.
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.src VALUES (1002, 3, 1002)';
+SET openivm_test_fail_point = 'concurrent_commit_before_create_watermarks';
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c, MAX(v) AS m FROM dl.src GROUP BY k;
+
+statement ok
+RESET openivm_test_fail_point;
+
+query I
+SELECT SUM(c) FROM dl.totals;
+----
+102
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v), COUNT(*), MAX(v) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v), COUNT(*), MAX(v) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+# An insert committed before the program loads the view is in the load, and the first refresh does not apply it again.
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.src VALUES (1003, 4, 1003)';
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.counts AS SELECT k, COUNT(*) AS c FROM dl.src GROUP BY k;
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+PRAGMA refresh('dl.counts');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.counts EXCEPT ALL SELECT k, COUNT(*) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, COUNT(*) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.counts));
+----
+0
+
+# A CREATE OR REPLACE that stops after it replaced the view's rows and publication, before it rewrote the
+# watermarks, leaves the view marked: the next refresh recomputes it rather than apply the insert its rows already
+# hold.
+statement ok
+CREATE TABLE dl.one(x INTEGER);
+INSERT INTO dl.one VALUES (1);
+CREATE MATERIALIZED VIEW dl.m AS SELECT count(*) AS n FROM dl.one;
+INSERT INTO dl.one VALUES (2);
+SET openivm_test_fail_point = 'create_interrupted_before_watermarks';
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dl.m AS SELECT count(*) AS n FROM dl.one;
+----
+create_interrupted_before_watermarks
+
+statement ok
+RESET openivm_test_fail_point;
+
+query II
+SELECT (SELECT n FROM dl.m), (SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'm');
+----
+2	true
+
+statement ok
+PRAGMA refresh('dl.m');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.m EXCEPT ALL SELECT count(*) FROM dl.one)
+  UNION ALL (SELECT count(*) FROM dl.one EXCEPT ALL SELECT * FROM dl.m));
+----
+0
+
+query II
+SELECT (SELECT n FROM dl.m), (SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'm');
+----
+2	false
+
+# Run to completion, the replacement clears the mark.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW dl.m AS SELECT count(*) AS n FROM dl.one;
+
+query I
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'm';
+----
+false
+
+# A native view whose metadata is placed in another database also takes the staged program; it loads its DuckLake
+# source in one transaction too.
+load {TEST_DIR}/create_concurrent_insert_native.db
+
+statement ok
+LOAD ducklake;
+SET openivm_disable_daemon=true;
+ATTACH 'ducklake:{TEST_DIR}/create_concurrent_insert.ducklake' AS dl (DATA_PATH '{TEST_DIR}/create_concurrent_insert_files');
+ATTACH '{TEST_DIR}/create_concurrent_insert_control.db' AS control;
+SET openivm_metadata_catalog='control';
+
+statement ok
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.src VALUES (1004, 0, 1004)';
+SET openivm_test_fail_point = 'concurrent_commit_before_create_watermarks';
+
+statement ok
+CREATE MATERIALIZED VIEW native_totals AS SELECT k, SUM(v) AS s FROM dl.src GROUP BY k;
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+PRAGMA refresh('native_totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM native_totals EXCEPT ALL SELECT k, SUM(v) FROM dl.src GROUP BY k)
+  UNION ALL (SELECT k, SUM(v) FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM native_totals));
+----
+0

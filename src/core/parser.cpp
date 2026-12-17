@@ -1907,6 +1907,20 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
+	const bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
+	                                      (view_catalog_prefix.empty() || view_target_catalog == default_db);
+	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
+	// The initial load, auxiliary state included, reads every source in one transaction, and the DuckLake snapshots
+	// that transaction reads become the sources' watermarks (create_mv_snapshot_metadata): a write committed after
+	// them is pending for the first refresh. A batched DuckLake creation keeps the transaction open until its
+	// physical commit; another staged program commits it after the load. A caller-transaction program runs in one
+	// transaction anyway.
+	const bool load_in_transaction =
+	    !caller_transactional_ddl && (batch_ducklake_creation || !facts.ducklake_table_info.empty());
+	if (load_in_transaction) {
+		ddl.push_back("BEGIN TRANSACTION");
+	}
+
 	// DISTINCT_INCREMENTAL: create the per-tuple count auxiliary table and store its
 	// metadata so refresh-time can find the source SQL, the column list, and the aux
 	// table name. The aux table is populated from the (DISTINCT-stripped) input SQL
@@ -2171,12 +2185,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
 	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", true) && !analysis.found_left_join &&
 	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
-	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
-	if (batch_ducklake_creation) {
-		// Keep the initial data and publication in one DuckLake commit. Native
-		// metadata remains outside this transaction, as required across catalogs.
-		ddl.push_back("BEGIN TRANSACTION");
-	}
+	// A batched creation keeps the initial data and publication in one DuckLake commit, the transaction of the load.
+	// Native metadata remains outside it, as required across catalogs.
 	if (!creation_search_path.IsNull()) {
 		ddl.push_back("SET search_path = " + creation_search_path.ToSQLString());
 	} else if (caller_location_differs) {
@@ -2220,12 +2230,36 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			emit_initial_ctas("create table " + initial_load_target + " as " + initial_query);
 		}
 	}
+	// The snapshot of each DuckLake source catalog the load read, kept in a variable of the program's connection
+	// until the watermarks are written.
+	map<string, string> load_snapshot_variables;
+	if (load_in_transaction) {
+		for (auto &entry : snapshot_update_tables_by_catalog) {
+			load_snapshot_variables.emplace(entry.first, "");
+		}
+		idx_t index = 0;
+		for (auto &entry : load_snapshot_variables) {
+			entry.second = "openivm_load_snapshot_" + to_string(index++);
+			ddl.push_back("SET VARIABLE " + entry.second + " = (SELECT id FROM " +
+			              SqlUtils::QuoteIdentifier(entry.first) + ".current_snapshot())");
+		}
+		if (!batch_ducklake_creation) {
+			ddl.push_back("COMMIT");
+		}
+	}
 	if (staged_cross_catalog_replace) {
 		// DuckDB cannot make the DuckLake objects and native metadata atomic
 		// together. Materialize the expensive replacement under an unpublished
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
+		} else if (replaces_view) {
+			// The replacement changes the view's tables and publication before its metadata, watermarks included,
+			// is rewritten. Mark the view first, durably: if the program stops in between, the next refresh
+			// recomputes the view from the definition its metadata still holds instead of applying source changes
+			// the replacement's rows already contain. The rewritten metadata clears the mark.
+			ddl.push_back("UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
+			              " SET refresh_in_progress = true WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
@@ -2551,6 +2585,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back("use " + default_catalog_schema);
 	}
 
+	for (auto point : {"concurrent_commit_before_create_watermarks", "create_interrupted_before_watermarks"}) {
+		if (!caller_transactional_ddl && MetadataLocator::TestPoint(context, point)) {
+			ddl.push_back(string(OPENIVM_DDL_TEST_POINT_PREFIX) + point);
+		}
+	}
 	// Record source-table metadata only after physical MV objects exist. If a later
 	// DuckLake publish fails, the DDL executor removes these rows before the retry.
 	add_profile_marker("create_mv_source_metadata", "rows=" + to_string(source_metadata_ddl.size()));
@@ -2589,11 +2628,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// or current_catalog. For cross-system MVs (native MV reading from dl.*),
 		// view_catalog_prefix is empty and current_catalog is the physical-default
 		// (e.g. the file DB) which doesn't have `current_snapshot()`.
-		string snapshot_catalog = SqlUtils::QuoteIdentifier(entry.first);
-		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = (SELECT id FROM " +
-		              snapshot_catalog + ".current_snapshot()) WHERE view_name = '" +
-		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name COLLATE \"binary\" IN (" +
-		              StringUtil::Join(table_literals, ", ") + ")");
+		auto load_snapshot = load_snapshot_variables.find(entry.first);
+		auto snapshot_sql = load_snapshot != load_snapshot_variables.end()
+		                        ? "getvariable('" + load_snapshot->second + "')"
+		                        : "(SELECT id FROM " + SqlUtils::QuoteIdentifier(entry.first) + ".current_snapshot())";
+		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = " + snapshot_sql +
+		              " WHERE view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) +
+		              "' AND table_name COLLATE \"binary\" IN (" + StringUtil::Join(table_literals, ", ") + ")");
 	}
 
 	// Publish the MV metadata last. CREATE MV touches both the physical DuckDB catalog
@@ -2648,8 +2689,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Compiled %lu DDL queries for bind phase\n", (unsigned long)ddl.size());
 
-	bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
-	                                (view_catalog_prefix.empty() || view_target_catalog == default_db);
 	// The view-specific program (everything after the system tables) in execution order.
 	// Caller-transaction programs are archived exactly as rendered for execution. Staged
 	// programs keep the operations the DDL executor resolves from catalog state at
@@ -2663,6 +2702,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
+		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_TEST_POINT_PREFIX) ||
 		    ddl[i] == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
 			continue;
 		}

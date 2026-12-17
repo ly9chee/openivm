@@ -542,6 +542,20 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			profiler.SetProfileTable(q.substr(strlen(OPENIVM_DDL_PROFILE_TABLE_PREFIX)));
 			continue;
 		}
+		if (StringUtil::StartsWith(q, OPENIVM_DDL_TEST_POINT_PREFIX)) {
+			flush_pending();
+			auto point = q.substr(strlen(OPENIVM_DDL_TEST_POINT_PREFIX));
+			try {
+				if (StringUtil::StartsWith(point, "concurrent_commit_")) {
+					MetadataLocator::ConcurrentCommit(context, point);
+				} else {
+					MetadataLocator::FailPoint(context, point);
+				}
+			} catch (std::exception &ex) {
+				fail_ddl(ex.what());
+			}
+			continue;
+		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_COLLATION_PREFIX)) {
 			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
 			program_collation.reset();

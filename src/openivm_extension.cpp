@@ -129,12 +129,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "and committing the view pinned to it, concurrent_commit_after_expiry_selection between the snapshots "
 	     "ducklake_expire_snapshots selects and the publications it keeps, "
 	     "concurrent_commit_then_data_error after the interruption marker, "
-	     "followed by a failing data statement, or concurrent_commit_before_create between planning and running a "
-	     "CREATE MATERIALIZED VIEW program)",
+	     "followed by a failing data statement, concurrent_commit_before_create between planning and running a "
+	     "CREATE MATERIALIZED VIEW program, or concurrent_commit_before_create_watermarks after a staged CREATE "
+	     "MATERIALIZED VIEW program loaded and published the view and before it records its source watermarks; "
+	     "create_interrupted_before_watermarks fails the program at that point)",
 	     LogicalType::VARCHAR, Value("")},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
 	     "refresh attempt",
+	     LogicalType::VARCHAR, Value("")},
+	    {openivm::TEST_CONCURRENT_SQL_ERROR_SETTING,
+	     "testing only: openivm_test_concurrent_sql must fail with an error containing this text, which the fail "
+	     "point then ignores",
 	     LogicalType::VARCHAR, Value("")},
 	    // Native refresh can optimize the finished incremental plan against the current deltas because the
 	    // generated SQL is executed immediately. The reusable base-view template always stays data-independent.

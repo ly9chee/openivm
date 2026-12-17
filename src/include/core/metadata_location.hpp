@@ -20,6 +20,8 @@ constexpr const char *METADATA_LEASE_SETTING = "openivm_metadata_lease_seconds";
 constexpr const char *TEST_FAIL_POINT_SETTING = "openivm_test_fail_point";
 // Test-only SQL that the concurrent_commit_* fail points commit from another connection.
 constexpr const char *TEST_CONCURRENT_SQL_SETTING = "openivm_test_concurrent_sql";
+// Test-only: the concurrent SQL must fail with an error containing this text, which the fail point then ignores.
+constexpr const char *TEST_CONCURRENT_SQL_ERROR_SETTING = "openivm_test_concurrent_sql_error";
 // Durable pointer, stored in <data catalog>.main, to the metadata location that owns
 // the OpenIVM objects of that catalog. Read on every resolution so a reopened
 // database finds its metadata without session configuration.

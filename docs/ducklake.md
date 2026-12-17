@@ -225,9 +225,12 @@ Insertions get multiplicity `+1`; deletions get multiplicity `-1`. This produces
 the same delta format as standard delta tables but without maintaining a separate copy.
 
 The last-refreshed snapshot ID is stored in `openivm_delta_tables` and updated
-after each refresh. The next refresh reads changes between the stored snapshot and the
-current one. If the stored snapshot or a later snapshot in that range has expired,
-OpenIVM recomputes the view once and resumes incremental maintenance from the new checkpoint.
+after each refresh. CREATE stores the snapshot its initial load read: the load,
+auxiliary state included, reads the sources in one transaction, so a write another
+client commits after it is pending for the first refresh. The next refresh reads
+changes between the stored snapshot and the current one. If the stored snapshot or
+a later snapshot in that range has expired, OpenIVM recomputes the view once and
+resumes incremental maintenance from the new checkpoint.
 
 ### N-term telescoping join rule
 
