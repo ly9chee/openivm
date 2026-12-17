@@ -125,7 +125,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
 	     "(concurrent_commit_before_pin before a refresh pins its DuckLake sources, concurrent_commit_before_data, "
 	     "concurrent_commit_after_data, concurrent_commit_before_publication between choosing a publication snapshot "
-	     "and committing the view pinned to it, concurrent_commit_then_data_error after the interruption marker, "
+	     "and committing the view pinned to it, concurrent_commit_after_expiry_selection between the snapshots "
+	     "ducklake_expire_snapshots selects and the publications it keeps, "
+	     "concurrent_commit_then_data_error after the interruption marker, "
 	     "followed by a failing data statement, or concurrent_commit_before_create between planning and running a "
 	     "CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},

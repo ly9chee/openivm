@@ -5,6 +5,7 @@
 #include "core/sql_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -12,7 +13,6 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -20,7 +20,6 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_subquery_expression.hpp"
-#include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -164,13 +163,6 @@ static constexpr const char *EXPIRE_SNAPSHOTS_FUNCTION = "ducklake_expire_snapsh
 // DuckLake's function by its full name: a schema of the search path can hold another of that name.
 static constexpr const char *EXPIRE_SNAPSHOTS_CALL = "system.main.ducklake_expire_snapshots";
 
-// DuckLake resolves its catalog argument as an identifier, so every spelling of it names the attached catalog
-// whose publications the expiry must keep.
-static string AttachedCatalogName(ClientContext &context, const string &name) {
-	auto catalog = Catalog::GetCatalogEntry(context, Identifier(name));
-	return catalog ? catalog->GetName().GetIdentifierName() : name;
-}
-
 // The DuckLake versions the scans of a publication view read. They come from the parsed definition: its text
 // can spell a pin without containing one, for instance in a quoted schema name.
 static void AppendPinnedVersions(ClientContext &context, const string &view_sql, vector<int64_t> &pins) {
@@ -214,44 +206,141 @@ int64_t PublishedSnapshot(ClientContext &context, const string &catalog, const s
 	return pins.empty() ? -1 : pins.front();
 }
 
-// The snapshots that OpenIVM publication views in `catalog` read, as committed now.
-static vector<int64_t> PinnedPublicationSnapshots(Connection &con, const string &catalog) {
-	auto views = SqlUtils::QueryOrThrow(
-	    con,
-	    "SELECT sql FROM duckdb_views() WHERE database_name = " + Value(catalog).ToSQLString() +
-	        " AND starts_with(view_name, " + Value(openivm::VISIBLE_TABLE_PREFIX).ToSQLString() + ")",
-	    "Could not read snapshot publications of '%s': %s", catalog);
+// A ducklake_expire_snapshots call as the binder resolved it: its arguments are evaluated, converted to the
+// parameter types and checked (a duplicate or unknown name fails the bind), and its catalog is the attachment
+// the caller's transaction resolved the name to. A transaction keeps that attachment for the name, however
+// another connection detaches and attaches lakes under it meanwhile.
+struct BoundExpiry {
+	// The attachment's name and id.
+	string catalog;
+	idx_t attachment;
+	// ", name => value" for every option the call gives but dry_run.
+	string options;
+	// NULL when the call does not give dry_run.
+	Value dry_run;
+
+	bool IsDryRun() const {
+		return !dry_run.IsNull() && dry_run.GetValue<bool>();
+	}
+};
+
+static BoundExpiry ReadBoundExpiry(ClientContext &context, const LogicalGet &get) {
+	D_ASSERT(!get.parameters.empty());
+	auto name = get.parameters[0].ToString();
+	auto attached = DatabaseManager::Get(context).GetDatabase(context, Identifier(name));
+	if (!attached) {
+		throw CatalogException("DuckLake catalog '%s' is not attached", name);
+	}
+	BoundExpiry expiry;
+	expiry.catalog = attached->GetName().GetIdentifierName();
+	expiry.attachment = attached->oid;
+	for (auto &parameter : get.named_parameters) {
+		auto option = parameter.first.GetIdentifierName();
+		if (StringUtil::CIEquals(option, "dry_run")) {
+			expiry.dry_run = parameter.second;
+		} else if (!parameter.second.IsNull()) {
+			expiry.options += ", " + SqlUtils::QuoteIdentifier(option) + " => " + parameter.second.ToSQLString();
+		}
+	}
+	return expiry;
+}
+
+// Calls `visit` for every ducklake_expire_snapshots scan of `plan`.
+static void VisitExpiryScans(LogicalOperator &plan, const std::function<void(LogicalGet &)> &visit) {
+	for (auto &child : plan.children) {
+		VisitExpiryScans(*child, visit);
+	}
+	// Subqueries not yet planned into joins keep their plans inside expressions.
+	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](unique_ptr<Expression> *root) {
+		ExpressionIterator::VisitExpression<BoundSubqueryExpression>(**root, [&](const BoundSubqueryExpression &sub) {
+			if (sub.Subquery().plan) {
+				VisitExpiryScans(*sub.Subquery().plan, visit);
+			}
+		});
+	});
+	if (plan.type == LogicalOperatorType::LOGICAL_GET &&
+	    StringUtil::CIEquals(plan.Cast<LogicalGet>().function.GetName().GetIdentifierName(),
+	                         EXPIRE_SNAPSHOTS_FUNCTION)) {
+		visit(plan.Cast<LogicalGet>());
+	}
+}
+
+// Resolves the catalog of `expiry` in the transaction of `con`, which keeps that attachment for the rest of
+// the transaction, and refuses another attachment than the one the call bound to.
+static AttachedDatabase &RequireBoundAttachment(Connection &con, const BoundExpiry &expiry) {
+	auto attached = DatabaseManager::Get(*con.context).GetDatabase(*con.context, Identifier(expiry.catalog));
+	if (!attached || attached->oid != expiry.attachment) {
+		throw CatalogException("DuckLake catalog '%s' was detached or attached again while %s selected its snapshots. "
+		                       "Retry the statement.",
+		                       expiry.catalog, EXPIRE_SNAPSHOTS_FUNCTION);
+	}
+	return *attached;
+}
+
+// The snapshots OpenIVM publication views in `attached` read, as its catalog holds them in the transaction of
+// `context`. Read from the catalog itself: neither a hidden attachment nor a function or macro that shadows a
+// system table function can hide one.
+static vector<int64_t> PinnedPublicationSnapshots(ClientContext &context, AttachedDatabase &attached) {
+	vector<string> definitions;
+	attached.GetCatalog().ScanSchemas(context, [&](SchemaCatalogEntry &schema) {
+		schema.Scan(context, CatalogType::VIEW_ENTRY, [&](CatalogEntry &entry) {
+			if (entry.type == CatalogType::VIEW_ENTRY &&
+			    StringUtil::StartsWith(entry.name.GetIdentifierName(), openivm::VISIBLE_TABLE_PREFIX)) {
+				definitions.push_back(entry.ToSQL());
+			}
+		});
+	});
 	vector<int64_t> pins;
-	for (idx_t row = 0; row < views->RowCount(); row++) {
-		AppendPinnedVersions(*con.context, views->Collection().GetValue(0, row).ToString(), pins);
+	for (auto &definition : definitions) {
+		AppendPinnedVersions(context, definition, pins);
 	}
 	return pins;
 }
 
-// The snapshots of `catalog` an expiry that selected `selection` must keep. Read the reservations before the
-// committed views: a publication releases its reservation once its view has committed, so one that is in
-// neither read chose its snapshot after the reservations were read, and that snapshot is not in `selection`.
-static unordered_set<int64_t> RetainedPublicationSnapshots(Connection &con, const string &catalog,
-                                                           const vector<int64_t> &selection) {
-	auto pins = con.context->db->GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
-	auto &db = *con.context->db;
-	auto reserved = pins->ReservedBeforeExpiry(db, AttachmentId(db, catalog), selection);
-	unordered_set<int64_t> retained(reserved.begin(), reserved.end());
-	for (auto id : PinnedPublicationSnapshots(con, catalog)) {
-		retained.insert(id);
-	}
-	return retained;
-}
+// The snapshots `expiry` selects, and those of them that publications read.
+struct ExpirySelection {
+	vector<int64_t> selected;
+	unordered_set<int64_t> pinned;
+};
 
-// The snapshot ids a dry run of `call` (ducklake_expire_snapshots with dry_run => true) returns.
-static vector<int64_t> ExpiredSnapshotIds(Connection &con, const string &call) {
-	auto result = SqlUtils::QueryOrThrow(con, "SELECT snapshot_id FROM " + call,
-	                                     "Could not list the snapshots DuckLake would expire: %s");
-	vector<int64_t> ids;
-	for (idx_t row = 0; row < result->RowCount(); row++) {
-		ids.push_back(result->Collection().GetValue(0, row).GetValue<int64_t>());
+// DuckLake selects the snapshots itself, so this runs the call as a dry run. The pins are read after the
+// selection: a publication that chooses its snapshot after that read does not choose one from the selection,
+// and one that chose it before is read here, from its reservation or its committed view. Waiting on the
+// mutation gate instead could deadlock a CHECKPOINT run inside a transaction that refreshed.
+// Every read resolves the catalog to the attachment the call bound to, or fails: the selection of one lake
+// must neither expire snapshots of another attached under its name nor hold back that lake's publications.
+static ExpirySelection SelectExpiredSnapshots(ClientContext &context, const BoundExpiry &expiry) {
+	ExpirySelection result;
+	Connection con(*context.db);
+	SqlUtils::CopyTimeZone(context, *con.context);
+	con.BeginTransaction();
+	RequireBoundAttachment(con, expiry);
+	auto selected =
+	    SqlUtils::QueryOrThrow(con,
+	                           "SELECT snapshot_id FROM " + string(EXPIRE_SNAPSHOTS_CALL) + "(" +
+	                               Value(expiry.catalog).ToSQLString() + expiry.options + ", dry_run => true)",
+	                           "Could not list the snapshots DuckLake would expire: %s");
+	for (idx_t row = 0; row < selected->RowCount(); row++) {
+		result.selected.push_back(selected->Collection().GetValue(0, row).GetValue<int64_t>());
 	}
-	return ids;
+	con.Commit();
+	if (result.selected.empty()) {
+		return result;
+	}
+	MetadataLocator::ConcurrentCommit(context, "concurrent_commit_after_expiry_selection");
+	// Read the reservations before the committed views: a publication releases its reservation once its view
+	// has committed, so one that is in neither read chose its snapshot after the reservations were read, and
+	// that snapshot is not in the selection. A dry run expires nothing and holds back no publication.
+	auto pins = context.db->GetObjectCache().GetOrCreate<PublicationPins>(PublicationPins::ObjectType());
+	auto reserved = pins->ReservedBeforeExpiry(*context.db, expiry.attachment,
+	                                           expiry.IsDryRun() ? vector<int64_t>() : result.selected);
+	result.pinned.insert(reserved.begin(), reserved.end());
+	con.BeginTransaction();
+	for (auto id : PinnedPublicationSnapshots(*con.context, RequireBoundAttachment(con, expiry))) {
+		result.pinned.insert(id);
+	}
+	con.Commit();
+	return result;
 }
 
 // Whether a call binds to DuckLake's ducklake_expire_snapshots, resolved as the binder resolves it. A
@@ -283,127 +372,73 @@ void RetainPublicationSnapshotsBeforeExpiry(PlannerExtensionInput &input, SQLSta
 	if (!call.function || !IsExpireSnapshotsCall(input.context, *call.function)) {
 		return;
 	}
-	auto &arguments = call.function->Cast<FunctionExpression>().GetArgumentsMutable();
-	if (arguments.empty()) {
-		return;
-	}
-	// Evaluate the arguments in the caller's session, which their expressions may read (getvariable, the
-	// transaction's now()). A call that cannot be evaluated here keeps its form; the post-bind check refuses
-	// it if it would expire a pinned snapshot.
-	string catalog;
-	string named_arguments;
-	string dry_run_argument;
+	// Bind a copy in the caller's transaction and session, as the call itself binds: its arguments can read
+	// them (getvariable, the transaction's now(), a cutoff without a zone). A call that does not bind here
+	// keeps its form: the binder reports the error, or, for a prepared call, the post-bind check refuses it
+	// if it would expire a pinned snapshot.
+	unique_ptr<BoundExpiry> expiry;
 	try {
 		auto binder = Binder::CreateBinder(input.context);
-		for (idx_t i = 0; i < arguments.size(); i++) {
-			if (arguments[i].HasName() != (i > 0)) {
-				return;
+		auto copy = call.Copy();
+		auto bound = binder->Bind(*copy);
+		VisitExpiryScans(*bound.plan, [&](LogicalGet &get) {
+			if (!expiry) {
+				expiry = make_uniq<BoundExpiry>(ReadBoundExpiry(input.context, get));
 			}
-			auto expression = arguments[i].GetExpression().Copy();
-			ConstantBinder constant_binder(*binder, input.context, "ducklake_expire_snapshots argument");
-			auto value = ExpressionExecutor::EvaluateScalar(input.context, *constant_binder.Bind(expression));
-			if (i == 0) {
-				catalog = AttachedCatalogName(input.context, value.ToString());
-				continue;
-			}
-			auto name = arguments[i].GetName().GetIdentifierName();
-			if (StringUtil::CIEquals(name, "dry_run")) {
-				dry_run_argument = ", dry_run => " + value.ToSQLString();
-			} else {
-				named_arguments += ", " + name + " => " + value.ToSQLString();
-			}
-		}
+		});
 	} catch (std::exception &) {
 		return;
 	}
-	auto call_prefix = string(EXPIRE_SNAPSHOTS_CALL) + "(" + Value(catalog).ToSQLString();
-	// DuckLake selects the snapshots itself; expire its selection minus the pinned ones. Read the pins after
-	// the selection: a publication that chooses its snapshot after this read does not choose one from the
-	// selection, and one that chose it before is read here, from its reservation or its committed view.
-	// Waiting on the mutation gate instead could deadlock a CHECKPOINT run inside a transaction that refreshed.
-	Connection con(*input.context.db);
-	// DuckLake converts the evaluated arguments to its parameter types in the dry run. A cutoff without a
-	// zone must be a time in the caller's zone and calendar there, as it is when DuckLake binds the call itself.
-	SqlUtils::CopyTimeZone(input.context, *con.context);
-	auto selection = ExpiredSnapshotIds(con, call_prefix + named_arguments + ", dry_run => true)");
-	auto pinned = RetainedPublicationSnapshots(con, catalog, selection);
+	if (!expiry) {
+		return;
+	}
+	// Expire DuckLake's selection minus the pinned snapshots, in the attachment the call bound to: the caller's
+	// transaction resolves the name to it again.
+	auto selection = SelectExpiredSnapshots(input.context, *expiry);
 	vector<Value> retained_selection;
-	for (auto id : selection) {
-		if (!pinned.count(id)) {
+	for (auto id : selection.selected) {
+		if (!selection.pinned.count(id)) {
 			retained_selection.push_back(Value::BIGINT(id));
 		}
 	}
 	// An explicitly empty version list expires nothing. Parse the replacement so its named argument has the
 	// form the table-function binder reads.
 	Parser parser(SqlUtils::BuiltinParserOptions(input.context));
-	parser.ParseQuery("CALL " + call_prefix + ", versions => " +
-	                  Value::LIST(LogicalType::BIGINT, std::move(retained_selection)).ToSQLString() + dry_run_argument +
-	                  ")");
+	parser.ParseQuery("CALL " + string(EXPIRE_SNAPSHOTS_CALL) + "(" + Value(expiry->catalog).ToSQLString() +
+	                  ", versions => " + Value::LIST(LogicalType::BIGINT, std::move(retained_selection)).ToSQLString() +
+	                  (expiry->dry_run.IsNull() ? "" : ", dry_run => " + expiry->dry_run.ToSQLString()) + ")");
 	// The replacement binds to the function the call named.
 	auto function_name = call.function->Cast<FunctionExpression>().GetQualifiedName();
 	call.function = std::move(parser.statements[0]->Cast<CallStatement>().function);
 	call.function->Cast<FunctionExpression>().SetQualifiedName(std::move(function_name));
-	OPENIVM_DEBUG_PRINT("[PUBLISH] Expiry of %s retains %zu pinned publication snapshots\n", catalog.c_str(),
-	                    pinned.size());
-}
-
-static void VerifyPlanRetainsPublications(ClientContext &context, LogicalOperator &plan) {
-	for (auto &child : plan.children) {
-		VerifyPlanRetainsPublications(context, *child);
-	}
-	// Subqueries not yet planned into joins keep their plans inside expressions.
-	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](unique_ptr<Expression> *root) {
-		ExpressionIterator::VisitExpression<BoundSubqueryExpression>(**root, [&](const BoundSubqueryExpression &sub) {
-			if (sub.Subquery().plan) {
-				VerifyPlanRetainsPublications(context, *sub.Subquery().plan);
-			}
-		});
-	});
-	if (plan.type != LogicalOperatorType::LOGICAL_GET) {
-		return;
-	}
-	auto &get = plan.Cast<LogicalGet>();
-	// Only expiry removes snapshots. File cleanup deletes files no surviving snapshot references; compaction
-	// keeps per-row snapshot ids, so a retained pin reads its rows from the compacted files.
-	if (!StringUtil::CIEquals(get.function.GetName().GetIdentifierName(), EXPIRE_SNAPSHOTS_FUNCTION)) {
-		return;
-	}
-	auto dry_run = get.named_parameters.find("dry_run");
-	if (dry_run != get.named_parameters.end() && !dry_run->second.IsNull() && dry_run->second.GetValue<bool>()) {
-		return;
-	}
-	D_ASSERT(!get.parameters.empty());
-	auto catalog = AttachedCatalogName(context, get.parameters[0].ToString());
-	Connection con(*context.db);
-	// The call as bound, as a dry run: a form the planner hook did not rewrite (a prepared or nested call)
-	// must not expire a pinned snapshot either.
-	string call = string(EXPIRE_SNAPSHOTS_CALL) + "(" + Value(catalog).ToSQLString();
-	for (auto &parameter : get.named_parameters) {
-		auto name = parameter.first.GetIdentifierName();
-		if (!parameter.second.IsNull() && !StringUtil::CIEquals(name, "dry_run")) {
-			call += ", " + SqlUtils::QuoteIdentifier(name) + " => " + parameter.second.ToSQLString();
-		}
-	}
-	call += ", dry_run => true)";
-	auto selection = ExpiredSnapshotIds(con, call);
-	if (selection.empty()) {
-		return;
-	}
-	auto pinned = RetainedPublicationSnapshots(con, catalog, selection);
-	for (auto id : selection) {
-		if (pinned.count(id)) {
-			throw CatalogException("%s would expire snapshot %lld of DuckLake catalog '%s', which an OpenIVM "
-			                       "materialized view publishes. Call it as CALL %s('%s', ...) with constant "
-			                       "arguments, which retains the snapshots materialized views read.",
-			                       EXPIRE_SNAPSHOTS_FUNCTION, id, catalog, EXPIRE_SNAPSHOTS_FUNCTION, catalog);
-		}
-	}
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Expiry of %s retains %zu pinned publication snapshots\n", expiry->catalog.c_str(),
+	                    selection.pinned.size());
 }
 
 void VerifyExpiryRetainsPublications(PlannerExtensionInput &input, BoundStatement &statement) {
-	if (statement.plan) {
-		VerifyPlanRetainsPublications(input.context, *statement.plan);
+	if (!statement.plan) {
+		return;
 	}
+	// Only expiry removes snapshots. File cleanup deletes files no surviving snapshot references; compaction
+	// keeps per-row snapshot ids, so a retained pin reads its rows from the compacted files.
+	// The call as bound: a form the planner hook did not rewrite (a prepared or nested call) must not expire a
+	// pinned snapshot either.
+	VisitExpiryScans(*statement.plan, [&](LogicalGet &get) {
+		auto expiry = ReadBoundExpiry(input.context, get);
+		if (expiry.IsDryRun()) {
+			return;
+		}
+		auto selection = SelectExpiredSnapshots(input.context, expiry);
+		for (auto id : selection.selected) {
+			if (selection.pinned.count(id)) {
+				throw CatalogException("%s would expire snapshot %lld of DuckLake catalog '%s', which an OpenIVM "
+				                       "materialized view publishes. Call it as CALL %s('%s', ...) with constant "
+				                       "arguments, which retains the snapshots materialized views read.",
+				                       EXPIRE_SNAPSHOTS_FUNCTION, id, expiry.catalog, EXPIRE_SNAPSHOTS_FUNCTION,
+				                       expiry.catalog);
+			}
+		}
+	});
 }
 
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,

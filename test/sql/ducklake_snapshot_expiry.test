@@ -260,3 +260,66 @@ query II
 SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
 ----
 4950	7950
+
+# Every argument is checked as DuckLake's binder checks it: a duplicate is refused, not collapsed into one of its
+# values, and the call expires nothing.
+statement ok
+INSERT INTO dl.other VALUES (9);
+
+statement ok
+INSERT INTO dl.other VALUES (10);
+
+statement ok
+CREATE OR REPLACE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+statement error
+CALL system.main.ducklake_expire_snapshots('dl', older_than => now(), dry_run => true, dry_run => false);
+----
+Duplicate named argument "dry_run"
+
+statement error
+CALL system.main.ducklake_expire_snapshots('dl', older_than => now(), DRY_RUN => true, dry_run => false);
+----
+Duplicate named argument
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) = n FROM snapshots_before;
+----
+true
+
+# The pins are read from the lake's catalog: a duckdb_views() macro of the default schema, which the search path
+# resolves before the system function, does not hide them.
+statement ok
+INSERT INTO dl.src VALUES (203, 4, 1000);
+
+statement ok
+PRAGMA refresh('dl.totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.totals EXCEPT ALL SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k)
+UNION ALL (SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k EXCEPT ALL SELECT * FROM dl.totals));
+----
+0
+
+statement ok
+INSERT INTO dl.other VALUES (11);
+
+statement ok
+CREATE MACRO main.duckdb_views() AS TABLE
+SELECT * FROM system.main.duckdb_views() WHERE database_name = 'memory';
+
+statement ok
+CALL system.main.ducklake_expire_snapshots('dl', older_than => now());
+
+statement ok
+DROP MACRO TABLE main.duckdb_views;
+
+query I
+SELECT n FROM dangling_pins;
+----
+0
+
+query II
+SELECT (SELECT SUM(s) FROM dl."AT (VERSION => draft)".drafts), (SELECT SUM(s) FROM dl.totals);
+----
+4950	8950

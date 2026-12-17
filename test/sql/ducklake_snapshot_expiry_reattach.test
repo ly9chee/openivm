@@ -71,3 +71,88 @@ query I
 SELECT SUM(s) FROM dl.totals;
 ----
 5950
+
+# A lake attached hidden keeps its pins: expiry reads them from the attachment's catalog, which duckdb_views()
+# does not list.
+statement ok
+DETACH dl;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/expiry_reattach_second.ducklake' AS dl (DATA_PATH '{TEST_DIR}/expiry_reattach_second_files', HIDDEN true);
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name='dl';
+----
+0
+
+statement ok
+INSERT INTO dl.src VALUES (202, 3, 1000);
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => now());
+
+query I
+SELECT SUM(s) FROM dl.totals;
+----
+5950
+
+statement ok
+DETACH dl;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/expiry_reattach_second.ducklake' AS dl (DATA_PATH '{TEST_DIR}/expiry_reattach_second_files');
+
+# Another connection attaches another lake under the name after the expiry selected its snapshots: the call
+# fails rather than apply that selection, or read pins, in the other lake.
+statement ok
+INSERT INTO dl.src VALUES (203, 4, 1000);
+
+statement ok
+CREATE TABLE snapshots_before AS SELECT count(*) AS n FROM dl.snapshots();
+
+statement ok
+SET openivm_test_concurrent_sql = 'DETACH dl; ATTACH ''ducklake:{TEST_DIR}/expiry_reattach_third.ducklake'' AS dl (DATA_PATH ''{TEST_DIR}/expiry_reattach_third_files'')';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_after_expiry_selection';
+
+statement error
+CALL ducklake_expire_snapshots('dl', older_than => now());
+----
+was detached or attached again while ducklake_expire_snapshots selected its snapshots
+
+statement ok
+RESET openivm_test_fail_point;
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+# The selection held back no publication of the lake attached meanwhile, whose snapshot ids are lower.
+statement ok
+CREATE TABLE dl.src(id INTEGER, k INTEGER, v INTEGER);
+INSERT INTO dl.src SELECT i, i % 5, i FROM range(10) t(i);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.third_totals AS SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dl.src GROUP BY k;
+
+query I
+SELECT SUM(s) FROM dl.third_totals;
+----
+45
+
+# The other lake kept every snapshot.
+statement ok
+DETACH dl;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/expiry_reattach_second.ducklake' AS dl (DATA_PATH '{TEST_DIR}/expiry_reattach_second_files');
+
+query I
+SELECT SUM(s) FROM dl.totals;
+----
+5950
+
+query I
+SELECT (SELECT count(*) FROM dl.snapshots()) = n FROM snapshots_before;
+----
+true
