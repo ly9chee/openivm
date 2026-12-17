@@ -120,6 +120,9 @@ The regular N-term path applies only when all of these conditions hold:
   per non-empty subset of the changed leaves, so three changed leaves cost 7 terms against 3
   and six cost 63 against 6, and every term scans the other inputs. With one or two changed
   leaves the in-process refresh keeps inclusion-exclusion and its FK and key-domain pruning.
+  A join with a DuckLake leaf never takes the in-process path: it uses the
+  [DuckLake N-term rule](../ducklake.md#n-term-telescoping-join-rule) when every leaf is a DuckLake
+  scan and `openivm_ducklake_nterm` is enabled, and inclusion-exclusion otherwise.
 - The materialized view is a `SIMPLE_PROJECTION`.
 - The join tree contains only inner joins, cross joins, or arbitrary inner predicates — or,
   with `openivm_regular_nterm_left` (default `true`), only inner and LEFT joins. For LEFT joins
