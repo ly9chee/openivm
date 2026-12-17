@@ -49,7 +49,10 @@ The examples below register hooks by selecting the key this way. A hook row whos
 - **Source views:** a refresh that is skipped because a source materialized view has an
   interrupted refresh runs none of its hooks. With remote metadata, a view with a `before` hook
   holds the refresh leases of its source views while it refreshes; when another client holds
-  one, the refresh is skipped with a warning before the hook runs.
+  one, the refresh is skipped with a warning before the hook runs, and when one of them was lost
+  (its renewal failed or came too late) the refresh fails before the hook runs. A `before` hook
+  commits ahead of its refresh, so a refresh deferred after its hook has run fails with an error
+  rather than being skipped; the next refresh after the source recovers runs the hook again.
 - **After-hooks:** when every write of the hook binds to the MV's own catalog, the hook runs in
   the refresh transaction; if it fails, the refresh rolls back. DuckLake MVs, hooks that write
   to another database, and scripts whose write targets cannot be resolved before execution run

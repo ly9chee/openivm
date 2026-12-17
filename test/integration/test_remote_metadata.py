@@ -719,6 +719,26 @@ def ducklake_lease_scenario(binary: Path, dsn: str, root: Path):
         assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "2"
         assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
         assert hooked.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
+        # Each source lease has its own heartbeat. One lost after it was taken lets another client take the source
+        # view and stop after its maintenance commit; the refresh then fails before its hook instead of committing
+        # the hook and deferring.
+        hooked.run("INSERT INTO lake.main.events VALUES (9102, 1, 7);\n" + cascade_off + f"PRAGMA refresh('{view}');\n")
+        hooked.expect_error(
+            f"SET openivm_test_concurrent_sql = {sql_literal(interruption)};\n"
+            "SET openivm_test_fail_point = 'source_lease_lost_before_hook';\n"
+            + cascade_off
+            + f"PRAGMA refresh('{downstream}');\n",
+            "stopped before its before-hook: the refresh lease on its source materialized view",
+        )
+        assert (
+            hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "2"
+        ), "the before-hook ran after a source lease was lost"
+        hooked.run(cascade_off + f"PRAGMA refresh('{view}');\nPRAGMA refresh('{downstream}');\n")
+        assert hooked.value("SELECT count(*) FROM lake.main.hook_log;") == "3"
+        assert hooked.value(bag_difference(view, base)) == "0", "recovery lost or doubled changes"
+        assert hooked.value(bag_difference(downstream, downstream_base)) == "0"
+        assert hooked.value(f"SELECT bool_or(refresh_in_progress) FROM control.{schema}.openivm_views;") == "false"
+        assert hooked.value(f"SELECT count(*) FROM control.{schema}.openivm_refresh_leases;") == "0"
     finally:
         drop_schema(binary, dsn, schema)
 

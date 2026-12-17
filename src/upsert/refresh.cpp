@@ -93,7 +93,8 @@ static vector<SourceView> SourceViews(const RefreshMetadata::ViewRecord &view_re
 // A before-hook commits ahead of the refresh it belongs to, so that refresh must not be deferred once the
 // hook has run. Within this database the mutation gate keeps every source view from starting a refresh in
 // between. Across clients sharing remote metadata the refresh leases of the source views do: taken before
-// the hook and its check of those views, and held until the refresh ends.
+// the hook and its check of those views, held until the refresh ends, and checked again right before the hook.
+// A refresh deferred after its before-hook ran all the same fails.
 // `location` is the registry of the view itself. Returns false, after saying so, when another client holds one.
 static bool LeaseSourceViews(ClientContext &context, Connection &con, const vector<SourceView> &sources,
                              const MetadataLocation &location, const string &display_name,
@@ -1741,11 +1742,12 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	};
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
+	vector<SourceView> sources;
 	if (has_refresh_hook) {
 		// A deferred refresh runs none of its hooks. RefreshViewAttempt repeats the check for the refresh itself.
 		auto view_record = RefreshMetadata(con).LoadView(view_name);
 		if (view_record) {
-			auto sources = SourceViews(*view_record, target.view_catalog_name);
+			sources = SourceViews(*view_record, target.view_catalog_name);
 			if ((hook_mode == "before" &&
 			     !LeaseSourceViews(context, con, sources, location, display_name(), source_leases)) ||
 			    DeferToInterruptedSources(context, con, sources, openivm::VIEWS_TABLE, display_name())) {
@@ -1753,6 +1755,26 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 			}
 		}
 	}
+	// Each lease has its own heartbeat and deadline: holding the object does not keep it. One that expired since it
+	// was taken may have let another client start, and be interrupted in, a refresh of that source view, which would
+	// defer this refresh after its hook has committed. Checked last thing before the hook.
+	auto require_source_leases = [&]() {
+		if (MetadataLocator::TestPoint(context, "source_lease_lost_before_hook")) {
+			for (auto &source_lease : source_leases) {
+				source_lease->SimulateTakeover(true);
+			}
+			MetadataLocator::ConcurrentCommit(context, "source_lease_lost_before_hook");
+		}
+		lease.Require(display_name());
+		for (idx_t i = 0; i < source_leases.size(); i++) {
+			if (source_leases[i]->Expired()) {
+				throw TransactionException(
+				    "IVM refresh of '%s' stopped before its before-hook: the refresh lease on its source materialized "
+				    "view '%s' was taken over or could not be renewed in time. Nothing was written; retry the refresh.",
+				    display_name(), RefreshMetadata::KeyDisplayName(sources[i].key));
+			}
+		}
+	};
 
 	bool pending_after_hook = false;
 	bool staged_after_hook = hook_mode == "after" && has_refresh_hook &&
@@ -1786,6 +1808,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	                         TrySkipEmptyRefresh(context, metadata, con, target, nullptr);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
+			require_source_leases();
 			run_hook();
 		}
 
@@ -1799,6 +1822,14 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 			// is owed for it; one still pending from an earlier refresh stays pending.
 			if (staged_after_hook) {
 				mark_after_hook(pending_after_hook);
+			}
+			if (hook_mode == "before") {
+				// The hook has committed for a refresh that did not run: not a successful skip.
+				throw TransactionException(
+				    "IVM refresh of '%s' was deferred after its before-hook committed: a source materialized view "
+				    "was interrupted in between. Refresh '%s' again once its sources have recovered; the hook runs "
+				    "again then.",
+				    display_name(), display_name());
 			}
 			return;
 		}

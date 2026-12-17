@@ -394,6 +394,87 @@ UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HA
 0
 
 # ==========================================
+# The same interruption after a child's before-hook has committed. Its refresh is then not a successful skip:
+# it fails, keeps the rows it last read, and runs the hook again once the parent has recovered.
+# ==========================================
+
+statement ok
+INSERT INTO dl.sales VALUES (3500, 'west', 1000);
+
+statement ok
+PRAGMA refresh('dl.region_totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
+UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
+----
+0
+
+statement ok
+CREATE TABLE big_before AS SELECT * FROM dl.big_regions;
+
+statement ok
+DELETE FROM hook_log;
+
+statement ok
+UPDATE openivm_refresh_hooks SET hook_sql = 'INSERT INTO hook_log VALUES (''before big_regions'')', mode = 'before'
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'big_regions');
+
+statement ok
+SET openivm_test_concurrent_sql = 'UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = ''region_totals''; UPDATE dl.main.openivm_data___openivm_mv_646c_6d61696e_726567696f6e5f746f74616c73_ SET total = total + 1000, cnt = cnt + 1 WHERE region = ''east''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_pin';
+
+statement error
+PRAGMA refresh('dl.big_regions');
+----
+was deferred after its before-hook committed
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+SET openivm_test_concurrent_sql = '';
+
+query I
+SELECT count(*) FROM hook_log;
+----
+1
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT * FROM big_before)
+UNION ALL (SELECT * FROM big_before EXCEPT ALL SELECT * FROM dl.big_regions));
+----
+0
+
+statement ok
+PRAGMA refresh('dl.region_totals');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.region_totals EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region)
+UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region EXCEPT ALL SELECT * FROM dl.region_totals));
+----
+0
+
+statement ok
+PRAGMA refresh('dl.big_regions');
+
+query I
+SELECT count(*) FROM hook_log;
+----
+2
+
+query I
+SELECT count(*) FROM ((SELECT * FROM dl.big_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)
+UNION ALL (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
+----
+0
+
+statement ok
+DELETE FROM openivm_refresh_hooks WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'big_regions');
+
+# ==========================================
 # A transaction keeps the snapshot of the lake it first read. One that started while the parent was
 # interrupted still reads the old publication next to the unpublished history after the parent has
 # recovered on another connection and the registry no longer marks it. A refresh or CREATE that runs in
