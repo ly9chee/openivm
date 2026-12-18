@@ -145,5 +145,28 @@ SELECT (SELECT count(*) FROM (FROM local_regions EXCEPT ALL FROM expected)), (SE
 ----
 0	0
 
+# A catalog spelled in another case takes the same caller-transaction path, so its refusal holds and no hook runs.
+statement ok
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO hook_log VALUES (''local_regions'')', 'replace'
+FROM openivm_views WHERE view_sql_name = 'local_regions';
+SET openivm_skip_empty_deltas = false;
+BEGIN;
+
+statement error
+PRAGMA refresh_options('MEMORY', 'main', 'local_regions');
+----
+not supported inside an explicit transaction
+
+statement ok
+ROLLBACK;
+RESET openivm_skip_empty_deltas;
+DELETE FROM openivm_refresh_hooks;
+
+query I
+SELECT count(*) FROM hook_log;
+----
+0
+
 statement ok
 CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;

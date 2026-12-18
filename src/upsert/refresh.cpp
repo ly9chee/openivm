@@ -2316,7 +2316,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	if (!target.view_catalog_name.empty()) {
 		auto current_database = SqlUtils::CurrentDatabase(metadata_con);
 		target.cross_system =
-		    target.cross_system || (!current_database.empty() && current_database != target.view_catalog_name);
+		    target.cross_system ||
+		    (!current_database.empty() && !StringUtil::CIEquals(current_database, target.view_catalog_name));
 	}
 	{
 		// The staged cross-catalog path below commits outside the caller's transaction.
