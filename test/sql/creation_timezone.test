@@ -755,6 +755,40 @@ SELECT (SELECT count(*) FROM (FROM legacy_join EXCEPT ALL FROM legacy_expected))
 ----
 0	0
 
+# A rebuild that fails leaves the view in place, also when the refresh spells the catalog in another case.
+statement ok
+SET openivm_shared_native_publication = false;
+
+statement ok
+CREATE TABLE tz_case_src (ts TIMESTAMP, x INT);
+
+statement ok
+INSERT INTO tz_case_src VALUES ('2024-01-01 00:00:00', 1);
+
+statement ok
+CREATE MATERIALIZED VIEW tz_case_mv AS SELECT ts::TIMESTAMPTZ AS z, x::TINYINT AS n FROM tz_case_src;
+
+statement ok
+RESET openivm_shared_native_publication;
+
+statement ok
+UPDATE openivm_views
+SET type = 3, reclassification_query = sql_string, classification_version = 'previous', creation_timezone = NULL
+WHERE view_sql_name = 'tz_case_mv';
+
+statement ok
+INSERT INTO tz_case_src VALUES ('2024-01-02 00:00:00', 128);
+
+statement error
+PRAGMA refresh_options('MEMORY', 'main', 'tz_case_mv');
+----
+128
+
+query I
+SELECT n FROM tz_case_mv;
+----
+1
+
 # Replacing a DuckLake view is not atomic, so it is refused. Dropping and creating the view works.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';

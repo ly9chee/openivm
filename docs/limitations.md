@@ -175,7 +175,9 @@ representation can differ from DuckDB's input-order-dependent choice. Only
 delta-touched equivalence classes participate in ordinary incremental refresh.
 Initial load and full refresh read the same selected representatives as the aux
 state. Existing aux-state MVs must be recreated with `CREATE OR REPLACE
-MATERIALIZED VIEW` to populate the identity and representative metadata.
+MATERIALIZED VIEW`, or with `DROP` and `CREATE` where replacement is refused (see
+**`CREATE OR REPLACE` that would not be atomic is refused** below), to populate the identity
+and representative metadata.
 
 Complex or limited DISTINCT inputs additionally persist the exact selected
 aggregate-input bag in `<candidate_count_table>_selected`. Initial load and full
@@ -270,7 +272,7 @@ other dialects.
   and MAP values), so a case-only update of a NOCASE view is applied; group, partition, join and
   DISTINCT keys follow the view's collation. Other dialects compare strings byte-wise already
   and get no such keys. To change a view's collation,
-  recreate it (`CREATE OR REPLACE`). A refresh
+  recreate it (`CREATE OR REPLACE`, or `DROP` and `CREATE` where replacement is refused, below). A refresh
   inside an explicit transaction runs each view's statements in the caller's connection
   under the view's collation and then restores the session's (through the internal, hidden
   session option `openivm_internal_refresh_collation`, which rejects any other use). The switch

@@ -2656,8 +2656,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Compiled %lu DDL queries for bind phase\n", (unsigned long)ddl.size());
 
-	bool caller_transactional_ddl = !target_is_ducklake && !metadata_spans_databases &&
-	                                (view_catalog_prefix.empty() || view_target_catalog == default_db);
+	bool caller_transactional_ddl =
+	    !target_is_ducklake && !metadata_spans_databases &&
+	    (view_catalog_prefix.empty() || StringUtil::CIEquals(view_target_catalog, default_db));
 	// The view-specific program (everything after the system tables) in execution order.
 	// Caller-transaction programs are archived exactly as rendered for execution. Staged
 	// programs keep the operations the DDL executor resolves from catalog state at
