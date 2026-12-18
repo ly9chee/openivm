@@ -444,6 +444,18 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    SharesNativePublicationStorage(context, internal_target_catalog, internal_target_schema, view_name);
 	string qvn = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
 	bool staged_cross_catalog_replace = target_is_ducklake && parse_data_ref.is_replace;
+	if (staged_cross_catalog_replace && !parse_data_ref.reclassify) {
+		// The swap commits before the metadata: a replacement stopped in between would leave rows loaded under a
+		// new zone maintained under the recorded one.
+		auto replaced_timezone = metadata.GetCreationTimeZone(view_name);
+		if (!replaced_timezone.IsNull() && replaced_timezone.ToString() != creation_timezone) {
+			auto zone = replaced_timezone.ToString();
+			throw NotImplementedException("CREATE OR REPLACE of DuckLake materialized view '%s' cannot change its "
+			                              "TimeZone from '%s'. Run it with SET TimeZone = '%s' and the Gregorian "
+			                              "calendar, or drop and create the view",
+			                              sql_view_name, zone, zone);
+		}
+	}
 	auto replaced_auxiliary_tables =
 	    parse_data_ref.is_replace ? metadata.GetAuxiliaryTables(view_name) : vector<string>();
 	auto replaced_sources = parse_data_ref.is_replace
@@ -2219,15 +2231,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// DuckDB cannot make the DuckLake objects and native metadata atomic
 		// together. Materialize the expensive replacement under an unpublished
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
-		auto replaced_timezone = metadata.GetCreationTimeZone(view_name);
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
-		} else if (replaced_timezone.IsNull() ? pinned_timezone : replaced_timezone.ToString() != creation_timezone) {
-			// The swapped rows follow the new TimeZone before the metadata records it. Mark the view first: if the
-			// program stops in between, the next refresh recomputes it rather than applying changes under the old
-			// zone to those rows. The rewritten metadata clears the mark.
-			ddl.push_back("UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-			              " SET refresh_in_progress = true WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);

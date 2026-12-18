@@ -4,6 +4,8 @@
 
 require openivm
 
+require parquet
+
 require icu
 
 statement ok
@@ -752,3 +754,54 @@ SELECT (SELECT count(*) FROM (FROM legacy_join EXCEPT ALL FROM legacy_expected))
        (SELECT count(*) FROM (FROM legacy_expected EXCEPT ALL FROM legacy_join));
 ----
 0	0
+
+# A DuckLake replacement commits its tables before its metadata, so it keeps the recorded TimeZone.
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+ATTACH '{TEST_DIR}/creation_timezone_lake.db' AS tz_dl (TYPE ducklake);
+
+statement ok
+CREATE TABLE tz_dl.t (ts TIMESTAMP);
+
+statement ok
+INSERT INTO tz_dl.t VALUES ('2024-01-01 00:00:00');
+
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+statement ok
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
+----
+cannot change its TimeZone from 'America/Los_Angeles'
+
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
+
+statement ok
+INSERT INTO tz_dl.t VALUES ('2024-01-02 00:00:00');
+
+statement ok
+PRAGMA refresh('tz_dl.mv_lake_zone');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_zone EXCEPT ALL SELECT ts::TIMESTAMPTZ, 1 FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_zone));
+----
+0	0
+
+statement ok
+SET TimeZone = 'UTC';
