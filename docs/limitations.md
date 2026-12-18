@@ -291,7 +291,9 @@ other dialects.
   `TimeZone`. To change a view's `TimeZone`, recreate it. Views created before OpenIVM recorded it
   have a NULL `creation_timezone`: they refresh under the refreshing session's `TimeZone`, and
   casts that read it remain non-deterministic for them. A full-refresh view of an older OpenIVM
-  version that is reclassified on refresh records the refreshing session's `TimeZone`.
+  version that reclassification rebuilds records the refreshing session's `TimeZone`; one that
+  keeps its storage keeps a NULL `creation_timezone`. A DuckLake `CREATE OR REPLACE` cannot
+  change a recorded `TimeZone`.
   `openivm_compile_with_facts` plans under the recorded `TimeZone`, but an external executor
   must also run the program under it. ICU reads these casts in the session's `Calendar` too, so
   the zone is recorded only for a view created under the Gregorian calendar (the default), and
