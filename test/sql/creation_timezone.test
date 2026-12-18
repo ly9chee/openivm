@@ -180,6 +180,11 @@ SELECT (SELECT count(*) FROM (FROM mv_legacy_tz EXCEPT ALL FROM local_tz_expecte
 ----
 0	0
 
+query I
+SELECT count(*) FROM legacy_hook_log;
+----
+1
+
 statement ok
 ROLLBACK;
 RESET openivm_skip_empty_deltas;
