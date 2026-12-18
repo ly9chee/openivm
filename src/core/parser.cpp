@@ -444,18 +444,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    SharesNativePublicationStorage(context, internal_target_catalog, internal_target_schema, view_name);
 	string qvn = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
 	bool staged_cross_catalog_replace = target_is_ducklake && parse_data_ref.is_replace;
-	if (staged_cross_catalog_replace && !parse_data_ref.reclassify) {
-		// The swap commits before the metadata: a replacement stopped in between would leave rows loaded under a
-		// new zone maintained under the recorded one.
-		auto replaced_timezone = metadata.GetCreationTimeZone(view_name);
-		if (!replaced_timezone.IsNull() && replaced_timezone.ToString() != creation_timezone) {
-			auto zone = replaced_timezone.ToString();
-			throw NotImplementedException("CREATE OR REPLACE of DuckLake materialized view '%s' cannot change its "
-			                              "TimeZone from '%s'. Run it with SET TimeZone = '%s' and the Gregorian "
-			                              "calendar, or drop and create the view",
-			                              sql_view_name, zone, zone);
-		}
-	}
 	auto replaced_auxiliary_tables =
 	    parse_data_ref.is_replace ? metadata.GetAuxiliaryTables(view_name) : vector<string>();
 	auto replaced_sources = parse_data_ref.is_replace
@@ -478,6 +466,18 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		throw NotImplementedException("CREATE OR REPLACE is not supported for "
 		                              "snapshot-published materialized views");
+	}
+	if (parse_data_ref.is_replace && (target_is_ducklake || metadata_spans_databases) && !parse_data_ref.reclassify) {
+		// The data commits before the metadata: a replacement stopped in between would leave rows loaded under a
+		// new zone maintained under the recorded one.
+		auto replaced_timezone = metadata.GetCreationTimeZone(view_name);
+		if (!replaced_timezone.IsNull() && replaced_timezone.ToString() != creation_timezone) {
+			auto zone = replaced_timezone.ToString();
+			throw NotImplementedException("CREATE OR REPLACE of materialized view '%s' cannot change its TimeZone "
+			                              "from '%s'. Run it with SET TimeZone = '%s' and the Gregorian calendar, "
+			                              "or drop and create the view",
+			                              sql_view_name, zone, zone);
+		}
 	}
 	string staged_data_table = "openivm_stage_" + view_name;
 	string staged_qdt = internal_catalog_prefix + SqlUtils::QuoteIdentifier(staged_data_table);
@@ -1430,10 +1430,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    !IncrementalTableNames::IsMaintenanceTable(source.table_name) &&
 			    data.GetColumns().GetColumnNames() == output_names && data.GetTypes() == output_types;
 		}
+		auto unpinned = refresh_type != RefreshType::FULL_REFRESH && pinned_timezone &&
+		                        metadata.GetCreationTimeZone(view_name).IsNull()
+		                    ? BuildCreateMVPlanFacts(plan.get(), current_catalog, false).analysis
+		                    : PlanAnalysis();
+		// A DuckLake rebuild records its watermarks after its load commits, so a row committed in between would count
+		// as consumed. A view that is incremental only under a recorded TimeZone stays on full refresh there.
+		if (target_is_ducklake && !unpinned.incremental_compatible) {
+			return finish_reclassification(
+			    ", full_refresh_reason = " + Value(unpinned.incompatible_reason).ToSQLString(), true);
+		}
 		// Rows stored before the view recorded a TimeZone may come from any zone. A projection that is stable
 		// only under the recorded TimeZone is rebuilt, which computes its rows under the zone it then records.
-		if (reuse_storage && pinned_timezone && metadata.GetCreationTimeZone(view_name).IsNull() &&
-		    !BuildCreateMVPlanFacts(plan.get(), current_catalog, false).analysis.incremental_compatible) {
+		if (!unpinned.incremental_compatible) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Rebuilding %s to record its TimeZone\n", view_name.c_str());
 			reuse_storage = false;
 		}

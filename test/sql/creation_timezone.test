@@ -805,3 +805,57 @@ SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_zone EXCEPT ALL SELECT
 
 statement ok
 SET TimeZone = 'UTC';
+
+# A DuckLake rebuild records its watermarks after its load commits. A view from before the TimeZone was recorded
+# stays on full refresh there, instead of becoming incremental through the zone it would record.
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_legacy AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+
+statement ok
+SET Calendar = 'gregorian';
+
+statement ok
+UPDATE openivm_views SET reclassification_query = sql_string, classification_version = 'previous'
+WHERE view_sql_name = 'mv_lake_legacy';
+
+statement ok
+INSERT INTO tz_dl.t VALUES ('2024-01-03 00:00:00');
+
+statement ok
+PRAGMA refresh('tz_dl.mv_lake_legacy');
+
+query IIT
+SELECT type, classification_version = 'previous', creation_timezone FROM openivm_views
+WHERE view_sql_name = 'mv_lake_legacy';
+----
+3	false	NULL
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_legacy EXCEPT ALL SELECT ts::TIMESTAMPTZ FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_legacy));
+----
+0	0
+
+# A snapshot-published view refuses every replacement, so the error does not suggest retrying in its zone.
+statement ok
+SET openivm_snapshot_publication = true;
+
+statement ok
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_pub AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_pub AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+----
+not supported for snapshot-published materialized views
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+RESET openivm_snapshot_publication;
