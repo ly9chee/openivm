@@ -88,10 +88,10 @@ The join result is a projection, so the upsert uses [counting-based consolidatio
 
 ## Regular-table N-term compilation
 
-Eligible regular-table joins use an N-term telescoping rule, both when OpenIVM compiles
-refresh SQL ahead of execution and when a direct refresh (a `PRAGMA refresh` outside an
-explicit transaction) finds three or more changed join inputs. For a join over N leaves, the compiler emits at most N terms instead
-of 2^N − 1:
+Eligible regular-table joins use an N-term telescoping rule when OpenIVM compiles refresh
+SQL ahead of execution, and when a direct refresh (a `PRAGMA refresh` outside an explicit
+transaction) finds three or more changed join inputs. For a join over N leaves, the compiler
+emits at most N terms instead of 2^N − 1:
 
 ```
 Term 0: delta(T0)   join T1_old      join T2_old      join ... join T(N-1)_old
@@ -115,17 +115,14 @@ treats every leaf with no pending delta rows the same way.
 
 The regular N-term path applies only when all of these conditions hold:
 
-- OpenIVM is compiling SQL ahead of execution (`compile_only`), or a direct refresh has at
-  least three join leaves with pending delta rows. `compile_only` covers external engines and
-  a `PRAGMA refresh` inside the caller's explicit transaction, whose pending deltas the planner
-  cannot count, so `BEGIN; PRAGMA refresh('user_orders'); COMMIT;` telescopes even when only
-  two inputs changed. Inclusion-exclusion builds one term
-  per non-empty subset of the changed leaves, so three changed leaves cost 7 terms against 3
-  and six cost 63 against 6, and every term scans the other inputs. With one or two changed
-  leaves a direct refresh keeps inclusion-exclusion and its FK and key-domain pruning.
-  The direct path also requires `openivm_skip_empty_deltas` (default `true`), which
-  detects the changed leaves.
-  A join with a DuckLake leaf never takes the direct path: it uses the
+- OpenIVM is compiling SQL ahead of execution (`compile_only`: external engines, and a
+  `PRAGMA refresh` inside an explicit transaction, whose pending deltas cannot be counted, so
+  `BEGIN; PRAGMA refresh('user_orders'); COMMIT;` telescopes even with two changed inputs), or a
+  direct refresh has at least three join leaves with pending delta rows. Inclusion-exclusion
+  builds one term per non-empty subset of the changed leaves (7 against 3 for three, 63 against
+  6 for six), each scanning the other inputs; with fewer changed leaves a direct refresh keeps it
+  and its FK and key-domain pruning. The direct path requires `openivm_skip_empty_deltas`
+  (default `true`), which detects the changed leaves, and no DuckLake leaf: such joins use the
   [DuckLake N-term rule](../ducklake.md#n-term-telescoping-join-rule) when every leaf is a DuckLake
   scan and `openivm_ducklake_nterm` is enabled, and inclusion-exclusion otherwise.
 - The materialized view is a `SIMPLE_PROJECTION`.

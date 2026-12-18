@@ -314,14 +314,14 @@ unsupported; use DROP VIEW and CREATE. Snapshot advancement is performed by the
 native refresh executor; exported refresh SQL alone does not perform publication.
 The option defaults to false and does not enable snapshot publication in Spark.
 
-Users who opt in must also serialize snapshot expiry, `DETACH`/`ATTACH` of the
-lake, and refreshes or creation of these views; OpenIVM does not coordinate them.
-While a parent's refresh is interrupted, for example after its maintenance commit
-and before it moved its pin, refreshing a child and creating a view over the
-parent fail with `Refresh '<parent>' first`, before any refresh hook of the child
-runs. Refresh the parent, then the children. `CREATE MATERIALIZED VIEW` over a
-snapshot-published view, and refreshing a native child of one, are not supported
-inside an explicit transaction, whose snapshot can predate the parent's state.
+Users who opt in must serialize snapshot expiry, `DETACH`/`ATTACH` of the lake, and
+refreshes or creation of these views; OpenIVM does not coordinate them. While a
+parent's refresh is interrupted (after its maintenance commit, before it moves its
+pin), refreshing a child or creating a view over the parent fails with
+`Refresh '<parent>' first` before any child hook runs; refresh the parent first.
+Neither creating a view over a snapshot-published view nor refreshing a native child
+of one is supported inside an explicit transaction, whose snapshot can predate the
+parent's state.
 
 ## Limitations
 

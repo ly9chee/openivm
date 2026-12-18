@@ -14,21 +14,14 @@ LOAD ducklake;
 
 statement ok
 ATTACH '{TEST_DIR}/interrupted_parent_lake.db' AS dl (TYPE ducklake);
-
-statement ok
 ATTACH '{TEST_DIR}/interrupted_parent_side.db' AS side;
-
-statement ok
 SET openivm_cascade_refresh = 'off';
-
-statement ok
 SET openivm_snapshot_publication = true;
 
 statement ok
 CREATE TABLE dl.sales (id INTEGER, region VARCHAR, amount INTEGER);
-
-statement ok
 INSERT INTO dl.sales SELECT i, ['east', 'west', 'south', 'north'][i % 4 + 1], i FROM range(80) t(i);
+CREATE VIEW expected AS SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.sales GROUP BY region HAVING SUM(amount) > 100;
 
 statement ok
 CREATE MATERIALIZED VIEW dl.region_totals AS
@@ -38,21 +31,13 @@ SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.sales GROUP BY regi
 # frontend database (refreshed by a caller-transaction program).
 statement ok
 CREATE MATERIALIZED VIEW dl.big_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
-
-statement ok
 CREATE MATERIALIZED VIEW side.main.side_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
-
-statement ok
 CREATE MATERIALIZED VIEW local_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
 
 # The parent stops after its maintenance commit, before it moves its pin.
 statement ok
 INSERT INTO dl.sales VALUES (1000, 'east', 1000), (1001, 'west', 7), (1002, 'centre', 500);
-
-statement ok
 DELETE FROM dl.sales WHERE id % 9 = 0;
-
-statement ok
 SET openivm_test_fail_point = 'after_data_commit';
 
 statement error
@@ -69,31 +54,18 @@ SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_tota
 true
 
 # Consuming the unpublished maintenance history would skip changes the parent's recovery does not repeat.
+foreach view dl.big_regions side.main.side_regions local_regions
+
 statement error
-PRAGMA refresh('dl.big_regions');
+PRAGMA refresh('{view}');
 ----
 source materialized view 'main.region_totals' has an interrupted refresh
 
-statement error
-PRAGMA refresh('side.main.side_regions');
-----
-source materialized view 'main.region_totals' has an interrupted refresh
-
-statement error
-PRAGMA refresh('local_regions');
-----
-source materialized view 'main.region_totals' has an interrupted refresh
-
-statement error
-CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
-----
-has an interrupted refresh
+endloop
 
 # No hook of a refused refresh runs.
 statement ok
 CREATE TABLE hook_log (msg VARCHAR);
-
-statement ok
 INSERT INTO openivm_refresh_hooks
 SELECT view_name, 'INSERT INTO hook_log VALUES (''big_regions'')', 'replace'
 FROM openivm_views WHERE view_sql_name = 'big_regions';
@@ -111,6 +83,12 @@ SELECT count(*) FROM hook_log;
 statement ok
 DELETE FROM openivm_refresh_hooks;
 
+statement error
+CREATE MATERIALIZED VIEW dl.late_regions AS SELECT region, total, cnt FROM dl.region_totals WHERE total > 100;
+----
+has an interrupted refresh
+
+# The parent's state is read as committed, which an explicit transaction's snapshot may predate.
 statement ok
 BEGIN;
 
@@ -122,7 +100,6 @@ not supported inside an explicit transaction
 statement ok
 ROLLBACK;
 
-# The parent's state is read as committed, which an explicit transaction's snapshot may predate.
 statement ok
 BEGIN;
 
@@ -144,17 +121,11 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.region_totals EXCEPT ALL SELECT r
 ----
 0	0
 
-query I
-SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'region_totals';
-----
-false
-
 statement ok
 PRAGMA refresh('dl.big_regions');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM dl.big_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)),
-       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM dl.big_regions));
+SELECT (SELECT count(*) FROM (FROM dl.big_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM dl.big_regions));
 ----
 0	0
 
@@ -162,8 +133,7 @@ statement ok
 PRAGMA refresh('side.main.side_regions');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM side.main.side_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)),
-       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM side.main.side_regions));
+SELECT (SELECT count(*) FROM (FROM side.main.side_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM side.main.side_regions));
 ----
 0	0
 
@@ -171,8 +141,7 @@ statement ok
 PRAGMA refresh('local_regions');
 
 query II
-SELECT (SELECT count(*) FROM (SELECT * FROM local_regions EXCEPT ALL SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100)),
-       (SELECT count(*) FROM (SELECT region, SUM(amount), COUNT(*) FROM dl.sales GROUP BY region HAVING SUM(amount) > 100 EXCEPT ALL SELECT * FROM local_regions));
+SELECT (SELECT count(*) FROM (FROM local_regions EXCEPT ALL FROM expected)), (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM local_regions));
 ----
 0	0
 

@@ -38,7 +38,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 
 | Construct | Why |
 |---|---|
-| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. Casts between `TIMESTAMP`/`DATE` and `TIMESTAMPTZ` (including a timestamp literal without an offset) read the `TimeZone` and the `Calendar`, which a view created under the Gregorian calendar pins (see **TimeZone** below), so they stay incremental there; under another `Calendar` they use full refresh; other ICU functions that read the `TimeZone` still use full refresh. |
+| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. Casts between `TIMESTAMP`/`DATE` and `TIMESTAMPTZ` (including an offset-less timestamp literal) read `TimeZone` and `Calendar`; they stay incremental in views created under the Gregorian calendar, which pin both (see **TimeZone** below), and use full refresh otherwise, like other ICU functions that read the `TimeZone`. |
 | Non-additive scalar expression above an aggregate that references aggregate output (e.g. `CASE WHEN SUM(x) > 1000 THEN 'big' ELSE 'small' END`, string concat of aggregate results) | Can't sum deltas of the scalar, can't pass through either (value depends on merged aggregate state). The compiler triggers group-recompute for any non-summable non-key column — see below. |
 
 ## Constructs that trigger partial recompute (not full refresh, but not full incremental either)
@@ -174,10 +174,8 @@ and updates the aggregate. When multiple representations coexist, the selected
 representation can differ from DuckDB's input-order-dependent choice. Only
 delta-touched equivalence classes participate in ordinary incremental refresh.
 Initial load and full refresh read the same selected representatives as the aux
-state. Existing aux-state MVs must be recreated with `CREATE OR REPLACE
-MATERIALIZED VIEW`, or with `DROP` and `CREATE` where replacement is refused (see
-**`CREATE OR REPLACE` that would not be atomic is refused** below), to populate the identity
-and representative metadata.
+state. Existing aux-state MVs must be recreated (`CREATE OR REPLACE MATERIALIZED VIEW`, or
+`DROP` and `CREATE` where replacement is refused, below) to populate the identity and representative metadata.
 
 Complex or limited DISTINCT inputs additionally persist the exact selected
 aggregate-input bag in `<candidate_count_table>_selected`. Initial load and full
@@ -285,30 +283,24 @@ other dialects.
   When a query on the MV adds expressions that use DuckDB's default collation,
   those expressions use the reading session's default.
 
-- **TimeZone.** A view keeps the `TimeZone` in effect when it was created
-  (`openivm_views.creation_timezone`). Every refresh, incremental or full, plans and runs its
-  statements under that `TimeZone` on every connection it uses, including a refresh inside an
-  explicit transaction (through the same internal switch as the collation), whatever the
-  refreshing session, the daemon or a cascade sets. Hooks run under the refreshing session's
-  `TimeZone`. To change a view's `TimeZone`, recreate it. Views created before OpenIVM recorded it
-  have a NULL `creation_timezone`: they refresh under the refreshing session's `TimeZone`, and
-  casts that read it remain non-deterministic for them. A full-refresh view of an older OpenIVM
-  version that reclassification rebuilds records the refreshing session's `TimeZone`; one that
-  keeps its storage keeps a NULL `creation_timezone`. A DuckLake one that would be incremental only
-  under a recorded `TimeZone` stays on full refresh with a NULL `creation_timezone`.
-  `openivm_compile_with_facts` plans under the recorded `TimeZone`, but an external executor
-  must also run the program under it. ICU reads these casts in the session's `Calendar` too, so
-  the zone is recorded only for a view created under the Gregorian calendar (the default), and
-  its refreshes pin that calendar with the zone. A view created under another `Calendar`
-  records no `TimeZone`: it refreshes under the refreshing session's `TimeZone` and `Calendar`,
-  and a projection that depends on them uses full refresh.
+- **TimeZone.** A view records the `TimeZone` it was created under (`openivm_views.creation_timezone`).
+  Every refresh, incremental or full, plans and runs under it on every connection it uses, including
+  inside an explicit transaction (through the collation's internal switch), whatever the refreshing
+  session, the daemon or a cascade sets. Hooks run under the refreshing session's `TimeZone`. To
+  change it, recreate the view. ICU reads these casts in the `Calendar` too, so the zone is recorded,
+  and pinned with the Gregorian calendar, only for views created under that (default) calendar. A
+  view with a NULL `creation_timezone` (created under another `Calendar`, or before OpenIVM recorded
+  it) refreshes under the session's `TimeZone` and `Calendar`, and casts that read them keep it on
+  full refresh. Reclassification of an older full-refresh view records the session's `TimeZone` when
+  it rebuilds the view and keeps NULL when it keeps the storage; a DuckLake view that would be
+  incremental only under a recorded `TimeZone` stays on full refresh. `openivm_compile_with_facts`
+  plans under the recorded `TimeZone`, but an external executor must also run the program under it.
 
-- **`CREATE OR REPLACE` that would not be atomic is refused.** When a view's data is in
-  DuckLake, or its OpenIVM metadata is in another database than its data, the data and the
-  metadata commit separately, and a replacement stopped between them could leave the old
-  metadata over the new data. `CREATE OR REPLACE MATERIALIZED VIEW` of such an existing view
-  fails; run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW` instead. A new name is
-  created as usual, and native views with metadata in the same database are replaced as before.
+- **`CREATE OR REPLACE` that would not be atomic is refused.** When a view's data is in DuckLake, or
+  its OpenIVM metadata is in another database than its data, the two commit separately, and a
+  replacement stopped between them would leave the old metadata over the new data. Replacing such an
+  existing view fails; run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW`. New names,
+  and native views with metadata in the same database, are created or replaced as before.
 
 - **Refresh after overlapping native writes inside an explicit transaction.** A native
   refresh that runs in the caller's transaction reports a conflict if another connection
