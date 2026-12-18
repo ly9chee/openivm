@@ -405,8 +405,7 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	SqlUtils::CopyTimeZone(context, *conn->context);
 	SqlUtils::CopyDefaultCollation(context, *conn->context);
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
-	// Programs run under the caller's collation and TimeZone; a CREATE program pins the ones its planning recorded
-	// (below).
+	// Programs run under the caller's collation and TimeZone; a CREATE program pins its recorded ones (below).
 	auto program_collation =
 	    make_uniq<ScopedDefaultCollation>(*conn->context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	unique_ptr<ScopedTimeZone> program_timezone;

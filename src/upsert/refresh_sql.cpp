@@ -813,8 +813,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	if (owned_connection) {
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
-	// Plan (and run repair or probe queries) under the view's collation and TimeZone; a caller's planning context
-	// is restored.
+	// Plan (and run repair or probe queries) under the view's collation and TimeZone, restoring a caller's context.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	auto creation_timezone = metadata.GetCreationTimeZone(view_name);

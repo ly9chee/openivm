@@ -63,12 +63,10 @@ static string DisplayViewName(RefreshMetadata &metadata, const string &view_sche
 	return (view_schema_name.empty() ? string("main") : view_schema_name) + "." + metadata.GetViewSQLName(view_key);
 }
 
-// A child of a snapshot-published view reads its parent's maintenance table history. A parent refresh
-// interrupted after its maintenance commit has not moved its pin yet; consuming that history would advance the
-// child past changes its parent does not publish, and the parent's recovery would not repeat them. Refuse the
-// refresh until the parent has recovered. The parent's state is read as committed now: a program that reads the
-// sources in the caller's explicit transaction, whose snapshot may predate it, is refused. `views_table` is the
-// registry holding the child; a source view registers with its own catalog, which can be another registry.
+// Refuses a child refresh while a snapshot-published source view has an interrupted refresh: its maintenance
+// history runs past its pin, and consuming it would skip changes the parent's recovery does not repeat. The state is
+// read as committed, so an explicit-transaction caller program, whose snapshot may predate it, is refused.
+// `views_table` is the child's registry; a source view registers with its own catalog, possibly another registry.
 static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &con, const RefreshTarget &target,
                                             const RefreshMetadata::ViewRecord &record, const string &views_table,
                                             const string &display_name, bool caller_program = false) {
@@ -2345,8 +2343,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	RefreshMetadata metadata(metadata_con);
 	auto refresh_order = RefreshOrder(context, metadata_con, metadata, parameters, pipeline, target);
 
-	// Switch to each view's collation and TimeZone as its statements execute: a hook or concurrent SET GLOBAL may
-	// have moved them.
+	// Switch to each view's collation and TimeZone as its statements run: a hook or SET GLOBAL may have moved them.
 	auto caller_collation = SessionCollation::Capture(context);
 	auto caller_timezone = SessionTimeZone::Capture(context);
 	string program;

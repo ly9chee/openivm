@@ -270,9 +270,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
-	// Refreshes plan and run under the recorded TimeZone and the Gregorian calendar, so classification may treat casts
-	// that read them as stable. Captured once, like the collation, for planning and the program's executors
-	// (OPENIVM_DDL_TIMEZONE_PREFIX).
+	// Refreshes run under the recorded TimeZone and Gregorian calendar, so casts reading them classify as stable.
+	// Captured once, like the collation, for planning and the program's executors (OPENIVM_DDL_TIMEZONE_PREFIX).
 	const auto creation_timezone = SessionTimeZone::CreationTimeZone(context);
 	const bool pinned_timezone = !creation_timezone.empty();
 	ScopedTimeZone planning_timezone(context, pinned_timezone ? Value(creation_timezone) : Value());

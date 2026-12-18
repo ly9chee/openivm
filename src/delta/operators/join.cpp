@@ -1602,8 +1602,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	size_t N = leaves.size();
 	vector<unique_ptr<LogicalOperator>> terms;
 
-	// delta_status and leaf_refs come from the caller's DetectDeltaStatus. Both FK pruning and empty-delta skipping
-	// use them.
+	// delta_status and leaf_refs come from the caller's DetectDeltaStatus, for FK pruning and empty-delta skipping.
 	auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
 	uint64_t total_terms = (1ULL << N) - 1;
 	bool compile_only = compile_facts.compile_only;
@@ -2021,12 +2020,11 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		                    : !collect_ducklake_leaves ? "refresh type is outside SIMPLE_PROJECTION scope"
 		                                               : join_facts.ducklake_fallback_reason.c_str());
 	}
-	auto scans_ducklake = [](const JoinLeafInfo &l) {
-		auto *get = GetLeafScan(l);
-		return get && get->function.GetName().GetIdentifierName() == "ducklake_scan";
-	};
 	// Disabled N-term forces inclusion-exclusion.
-	bool all_ducklake = ducklake_nterm_enabled && std::all_of(leaves.begin(), leaves.end(), scans_ducklake);
+	bool all_ducklake = ducklake_nterm_enabled && std::all_of(leaves.begin(), leaves.end(), [](const JoinLeafInfo &l) {
+		                    auto *get = GetLeafScan(l);
+		                    return get && get->function.GetName().GetIdentifierName() == "ducklake_scan";
+	                    });
 	// DuckLake flattening may change N, but the same inclusive boundary applies.
 	if (N > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
 		throw NotImplementedException("IVM not supported for joins with more than 16 tables");
@@ -2040,22 +2038,16 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	bool regular_nterm_base = regular_nterm_allowed && compile_facts.compile_only;
 	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
 	DeltaSourceCache source_cache;
-	// Each leaf's pending-delta status is also detected once (single query per table without refresh delta activity:
-	// total + delete count). The native cutoff below and inclusion-exclusion share it; the DuckLake path does not
-	// use it.
+	// Each leaf's pending-delta status too, shared by the native cutoff and inclusion-exclusion.
 	DeltaStatus delta_status = {0, 0, 0, 0};
 	vector<JoinProbeSource> probe_sources(N);
 	if (!all_ducklake) {
 		delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
 		                                 probe_sources, compile_facts);
 	}
-	// A native refresh knows which deltas are pending. Inclusion-exclusion builds one term per non-empty subset of
-	// the changed leaves, telescoping one term per changed leaf: with three changed leaves that is 7 terms against 3,
-	// with six it is 63 against 6, and every term scans the other inputs. Below the cutoff inclusion-exclusion keeps
-	// its FK and key-domain pruning, which only apply to one changed leaf or tiny deltas. A DuckLake leaf has no
-	// pending-row count here and would always count as changed; its joins telescope through the DuckLake N-term
-	// rule, and openivm_ducklake_nterm=false must leave them on inclusion-exclusion. That includes a DuckLake scan
-	// hidden under a join inside a projected leaf.
+	// A native refresh knows which deltas are pending: inclusion-exclusion builds 2^k - 1 terms for k changed leaves,
+	// telescoping k. Below the cutoff inclusion-exclusion keeps its FK and key-domain pruning. A DuckLake leaf, even
+	// under a projected join, always looks changed; openivm_ducklake_nterm=false keeps it on inclusion-exclusion.
 	bool native_nterm = false;
 	if (regular_nterm_allowed && !compile_facts.compile_only && N >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED &&
 	    SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) &&
