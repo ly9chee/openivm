@@ -320,6 +320,14 @@ static bool IsDuckLakeScan(const LogicalOperator &op) {
 	return get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info;
 }
 
+static bool ContainsDuckLakeScan(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return op.Cast<LogicalGet>().function.GetName().GetIdentifierName() == "ducklake_scan";
+	}
+	return std::any_of(op.children.begin(), op.children.end(),
+	                   [](const unique_ptr<LogicalOperator> &child) { return ContainsDuckLakeScan(*child); });
+}
+
 struct JoinPlanFacts {
 	vector<JoinLeafInfo> leaves;
 	vector<JoinLeafInfo> ducklake_leaves;
@@ -2046,11 +2054,13 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	// with six it is 63 against 6, and every term scans the other inputs. Below the cutoff inclusion-exclusion keeps
 	// its FK and key-domain pruning, which only apply to one changed leaf or tiny deltas. A DuckLake leaf has no
 	// pending-row count here and would always count as changed; its joins telescope through the DuckLake N-term
-	// rule, and openivm_ducklake_nterm=false must leave them on inclusion-exclusion.
+	// rule, and openivm_ducklake_nterm=false must leave them on inclusion-exclusion. That includes a DuckLake scan
+	// hidden under a join inside a projected leaf.
 	bool native_nterm = false;
 	if (regular_nterm_allowed && !compile_facts.compile_only && N >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED &&
 	    SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) &&
-	    std::none_of(leaves.begin(), leaves.end(), scans_ducklake)) {
+	    std::none_of(leaves.begin(), leaves.end(),
+	                 [](const JoinLeafInfo &l) { return ContainsDuckLakeScan(*l.node); })) {
 		auto changed_mask = ((1ULL << N) - 1) & ~delta_status.empty_mask;
 		if (std::bitset<64>(changed_mask).count() >= openivm::REGULAR_NTERM_NATIVE_MIN_CHANGED) {
 			native_nterm = true;

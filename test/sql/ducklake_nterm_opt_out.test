@@ -267,3 +267,85 @@ SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST
        (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_6d5f696e636578_.sql'));
 ----
 true
+
+# ==========================================
+# A DuckLake input hidden under a projected join, beside two regular tables that both change. The opt-out
+# must still keep inclusion-exclusion.
+# ==========================================
+
+statement ok
+CREATE TABLE rd(k INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE re(k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO rd VALUES (221, 1), (330, 2), (440, 3);
+
+statement ok
+INSERT INTO re VALUES (221, 10), (330, 20), (550, 30);
+
+statement ok
+CREATE MATERIALIZED VIEW p_optout AS
+    SELECT p.k + 0 AS k, rd.v + 0 AS dv, re.v + 0 AS ev
+    FROM (SELECT a.v + b.v AS k FROM dl.a a JOIN rb b USING (id)) p JOIN rd ON p.k = rd.k JOIN re ON p.k = re.k;
+
+statement ok
+CREATE MATERIALIZED VIEW p_incex AS
+    SELECT p.k + 0 AS k, rd.v + 0 AS dv, re.v + 0 AS ev
+    FROM (SELECT a.v + b.v AS k FROM dl.a a JOIN rb b USING (id)) p JOIN rd ON p.k = rd.k JOIN re ON p.k = re.k;
+
+statement ok
+CREATE VIEW p_expected AS
+    SELECT p.k + 0 AS k, rd.v + 0 AS dv, re.v + 0 AS ev
+    FROM (SELECT a.v + b.v AS k FROM dl.a a JOIN rb b USING (id)) p JOIN rd ON p.k = rd.k JOIN re ON p.k = re.k;
+
+statement ok
+INSERT INTO rd VALUES (550, 4), (222, 5);
+
+statement ok
+DELETE FROM re WHERE k = 330;
+
+statement ok
+INSERT INTO re VALUES (440, 40), (222, 50);
+
+statement ok
+SET openivm_ducklake_nterm=false;
+
+statement ok
+PRAGMA refresh('p_optout');
+
+query II
+SELECT (SELECT count(*) FROM (FROM p_optout EXCEPT ALL FROM p_expected)),
+       (SELECT count(*) FROM (FROM p_expected EXCEPT ALL FROM p_optout));
+----
+0	0
+
+statement ok
+SET openivm_regular_nterm=false;
+
+statement ok
+PRAGMA refresh('p_incex');
+
+query II
+SELECT (SELECT count(*) FROM (FROM p_incex EXCEPT ALL FROM p_expected)),
+       (SELECT count(*) FROM (FROM p_expected EXCEPT ALL FROM p_incex));
+----
+0	0
+
+statement ok
+RESET openivm_regular_nterm;
+
+statement ok
+RESET openivm_ducklake_nterm;
+
+query I
+SELECT count(*) FROM p_optout;
+----
+5
+
+query I
+SELECT (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_705f6f70746f7574_.sql')) =
+       (SELECT len(regexp_extract_all(content, ' JOIN ')) FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_6d656d6f7279_6d61696e_705f696e636578_.sql'));
+----
+true
