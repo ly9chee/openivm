@@ -1870,7 +1870,7 @@ DELETE FROM sph_ex WHERE id IN (1, 6);
 statement ok
 UPDATE sph_ex SET v = v + 10, k = ['-0.0'::DOUBLE, 1.0], st = {'x': '-0.0'}, d = '-0.0' WHERE id IN (3, 4);
 
-foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win d_dwin
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
 
 foreach dialect postgres trino spark
 
@@ -1915,17 +1915,35 @@ endloop
 
 # A DISTINCT over a window (sph_ex_d_dwin) is a window-partition view whose stored query counts the zero signs of its
 # floating DISTINCT column. Its Spark program recomputes partitions from that stored query, embedded as DuckDB text
-# that the Spark bridge translates, so the lowered sign check keeps DuckDB's ~~ spelling of LIKE there and never
-# calls openivm_neg_sign. (finalize_refresh_sql accepts ~~ only in a window-partition program.)
+# that the private Spark bridge (openivm_spark_schema_only) translates, so the lowered sign check keeps DuckDB's ~~
+# spelling of LIKE there and never calls openivm_neg_sign. (finalize_refresh_sql accepts ~~ only in a window-partition
+# program for the bridge.)
 foreach cascade false true
+
+foreach dialect postgres trino
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
+FROM openivm_compile_with_facts('sph_ex_d_dwin', '{"target_dialect":"${dialect}","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
+statement ok
+SET openivm_spark_schema_only = true;
 
 query I
 SELECT any_value(refresh_type_name) = 'WINDOW_PARTITION'
    AND bool_or(regexp_matches(sql, 'CAST\(\w+ AS VARCHAR\) ~~ CAST\(''-%'' AS VARCHAR\)'))
    AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+   AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
 FROM openivm_compile_with_facts('sph_ex_d_dwin', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":${cascade}}');
 ----
 true
+
+statement ok
+RESET openivm_spark_schema_only;
 
 endloop
 

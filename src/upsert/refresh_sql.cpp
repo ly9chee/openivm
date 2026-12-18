@@ -408,9 +408,9 @@ static void AddSourceScanGuards(AstNode &node, const vector<GroupRecomputeScanGu
 // Whether a non-DuckDB program still holds DuckDB-only syntax: a call of the reserved openivm_neg_sign (lowered for
 // every other target before rendering), a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in either
 // lambda syntax, or, in a Spark program whose every query text is the target's own rendering, a LIKE operator in
-// DuckDB's ~~ spelling, which shows that DuckDB-dialect text reached it. A program that embeds the stored query
-// (`embeds_stored_query`) holds that text by design, with the lowered sign check spelled ~~, and the Spark bridge
-// translates it. Only unquoted tokens count, so user literals and quoted names never match.
+// DuckDB's ~~ spelling, which shows that DuckDB-dialect text reached it. For the private Spark bridge, a program that
+// embeds the stored query (`embeds_stored_query`) holds that text by design, with the lowered sign check spelled ~~,
+// and the bridge translates it. Only unquoted tokens count, so user literals and quoted names never match.
 static bool ContainsDuckDBOnlySyntax(const string &sql, SqlDialect dialect, bool embeds_stored_query) {
 	static const string ELEMENT = "openivm_zero_";
 	const string sign_function = openivm::NEGATIVE_SIGN_FUNCTION;
@@ -1046,7 +1046,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		return snapshot + refresh_sql + publish + (private_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true, bool embeds_stored_query = false) {
-		if (!duckdb_target && ContainsDuckDBOnlySyntax(refresh_sql, target_dialect, embeds_stored_query)) {
+		if (!duckdb_target &&
+		    ContainsDuckDBOnlySyntax(refresh_sql, target_dialect,
+		                             embeds_stored_query &&
+		                                 SqlUtils::GetBoolSetting(context, OPENIVM_SPARK_SCHEMA_ONLY_SETTING, false))) {
 			throw InternalException("OpenIVM emitted DuckDB-only syntax into a %s program for '%s'",
 			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
 		}
