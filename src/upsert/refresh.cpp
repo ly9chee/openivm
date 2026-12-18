@@ -82,7 +82,9 @@ static void RequireRecoveredSnapshotSources(ClientContext &context, Connection &
 			continue;
 		}
 		auto parent_name = RefreshMetadata::KeyDisplayName(parent);
-		if (caller_program && !context.transaction.IsAutoCommit()) {
+		// A native child refreshed on a helper connection would commit its hooks outside the caller's transaction.
+		if (!context.transaction.IsAutoCommit() &&
+		    (caller_program || !RefreshMetadata(con).IsDuckLakeCatalog(target.view_catalog_name))) {
 			throw NotImplementedException("Refreshing materialized view '%s' over the snapshot-published materialized "
 			                              "view '%s' is not supported inside an explicit transaction",
 			                              display_name, parent_name);
