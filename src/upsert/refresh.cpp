@@ -1938,7 +1938,8 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	auto pipeline_metadata_location = RefreshMetadata::UseCatalog(context, con, target.view_catalog_name);
 	// Only external data catalogs need a separate native metadata transaction.
 	auto metadata_catalog = SqlUtils::RequireCurrentDatabase(con, "OpenIVM could not resolve metadata catalog: %s");
-	target.cross_system = !target.view_catalog_name.empty() && metadata_catalog != target.view_catalog_name;
+	target.cross_system =
+	    !target.view_catalog_name.empty() && !StringUtil::CIEquals(metadata_catalog, target.view_catalog_name);
 
 	RefreshMetadata metadata(con);
 	if (!pipeline && parameters.values.size() > 1) {
