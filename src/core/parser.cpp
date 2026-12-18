@@ -1756,8 +1756,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Retaining consumer deltas across replacement of %s\n", view_name.c_str());
 	}
 
+	// A replacement whose data commits before its metadata first unregisters the replaced view, durably: a program
+	// stopped before the metadata commit leaves no view to refresh against the new data, and the replacement is
+	// retried.
+	const string unregister_replaced_view = "DELETE FROM " + metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
+	                                        RefreshMetadata::ViewKeyPredicate(view_name);
 	if (parse_data_ref.is_replace && !staged_cross_catalog_replace) {
 		add_profile_marker("create_mv_replace_cleanup");
+		if (metadata_spans_databases) {
+			ddl.push_back(unregister_replaced_view);
+		}
 		string qvn_drop = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
 		string qdv_drop = internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 		if (metadata_spans_databases) {
@@ -2244,6 +2252,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
+		} else {
+			ddl.push_back(unregister_replaced_view);
 		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
@@ -2568,8 +2578,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::HISTORY_TABLE, view_name));
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::PROFILE_TABLE, view_name));
 	}
-	// A replacement whose data commits before its metadata changes its sources, watermarks and definition together:
-	// a program stopped before the commit leaves the replaced view's metadata whole, never without sources.
+	// A replacement whose data commits before its metadata registers its sources, watermarks and definition together.
 	const bool staged_metadata_replace = parse_data_ref.is_replace && (target_is_ducklake || metadata_spans_databases);
 	const bool metadata_in_transaction = target_is_ducklake || staged_metadata_replace;
 	if (metadata_in_transaction) {

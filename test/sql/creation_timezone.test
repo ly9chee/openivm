@@ -860,8 +860,8 @@ SET TimeZone = 'UTC';
 statement ok
 RESET openivm_snapshot_publication;
 
-# A DuckLake replacement changes its sources and definition in one metadata transaction. A program stopped before
-# that commit keeps the replaced view's sources with its definition.
+# A DuckLake replacement swaps its data before its metadata, so it unregisters the replaced view first. A program
+# stopped in between leaves no view to refresh until the replacement is retried.
 statement ok
 CREATE TABLE tz_dl.u (ts TIMESTAMP);
 
@@ -879,11 +879,10 @@ test fail point 'create_mv_publish_metadata' simulated a process crash
 statement ok
 SET openivm_test_fail_point = '';
 
-query TT
-SELECT d.table_name, v.sql_string LIKE '%tz_dl.main.t%' FROM openivm_delta_tables d JOIN openivm_views v USING (view_name)
-WHERE v.view_sql_name = 'mv_lake_swap';
+statement error
+PRAGMA refresh('tz_dl.mv_lake_swap');
 ----
-t	true
+does not exist in IVM metadata
 
 statement ok
 CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_swap AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.u;
