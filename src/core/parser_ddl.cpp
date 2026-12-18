@@ -576,6 +576,10 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			} else {
 				current_profile_step = profile_op.step_name;
 				current_profile_detail = profile_op.detail;
+				// Test-only: stop the program before the phase openivm_test_fail_point names.
+				if (MetadataLocator::TestPoint(context, current_profile_step)) {
+					fail_ddl("stopped at openivm_test_fail_point " + current_profile_step);
+				}
 			}
 			continue;
 		}

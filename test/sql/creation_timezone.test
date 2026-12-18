@@ -859,3 +859,52 @@ SET TimeZone = 'UTC';
 
 statement ok
 RESET openivm_snapshot_publication;
+
+# A DuckLake replacement swaps its data before its metadata. A program stopped in between keeps the replaced view's
+# sources and definition, marked, so the next refresh recomputes the view.
+statement ok
+CREATE TABLE tz_dl.u (ts TIMESTAMP);
+
+statement ok
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_swap AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+
+statement ok
+SET openivm_test_fail_point = 'create_mv_publish_metadata';
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_swap AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.u;
+----
+stopped at openivm_test_fail_point create_mv_publish_metadata
+
+statement ok
+SET openivm_test_fail_point = '';
+
+query TT
+SELECT d.table_name, v.refresh_in_progress FROM openivm_delta_tables d JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'mv_lake_swap';
+----
+t	true
+
+statement ok
+INSERT INTO tz_dl.t VALUES ('2024-01-04 00:00:00');
+
+statement ok
+PRAGMA refresh('tz_dl.mv_lake_swap');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_swap EXCEPT ALL SELECT ts::TIMESTAMPTZ FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_swap));
+----
+0	0
+
+statement ok
+INSERT INTO tz_dl.t VALUES ('2024-01-05 00:00:00');
+
+statement ok
+PRAGMA refresh('tz_dl.mv_lake_swap');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_swap EXCEPT ALL SELECT ts::TIMESTAMPTZ FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_swap));
+----
+0	0
