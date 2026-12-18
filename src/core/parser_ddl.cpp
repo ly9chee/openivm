@@ -576,14 +576,6 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			} else {
 				current_profile_step = profile_op.step_name;
 				current_profile_detail = profile_op.detail;
-				// Test-only: stop before the phase openivm_test_fail_point names, as a process exit would.
-				if (MetadataLocator::TestPoint(context, current_profile_step)) {
-					if (!conn->context->transaction.IsAutoCommit()) {
-						conn->Rollback();
-					}
-					restore_outer_transaction();
-					MetadataLocator::FailPoint(context, current_profile_step);
-				}
 			}
 			continue;
 		}

@@ -1756,16 +1756,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Retaining consumer deltas across replacement of %s\n", view_name.c_str());
 	}
 
-	// A replacement whose data commits before its metadata first unregisters the replaced view, durably: a program
-	// stopped before the metadata commit leaves no view to refresh against the new data, and the replacement is
-	// retried.
-	const string unregister_replaced_view = "DELETE FROM " + metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
-	                                        RefreshMetadata::ViewKeyPredicate(view_name);
 	if (parse_data_ref.is_replace && !staged_cross_catalog_replace) {
 		add_profile_marker("create_mv_replace_cleanup");
-		if (metadata_spans_databases) {
-			ddl.push_back(unregister_replaced_view);
-		}
 		string qvn_drop = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
 		string qdv_drop = internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 		if (metadata_spans_databases) {
@@ -1787,9 +1779,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		for (auto &aux_table : replaced_auxiliary_tables) {
 			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
 		}
-		if (!metadata_spans_databases) {
-			ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::DELTA_TABLES_TABLE, view_name));
-		}
+		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::DELTA_TABLES_TABLE, view_name));
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::HISTORY_TABLE, view_name));
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::PROFILE_TABLE, view_name));
 	}
@@ -2252,8 +2242,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
-		} else {
-			ddl.push_back(unregister_replaced_view);
 		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
@@ -2574,20 +2562,15 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Record source-table metadata only after physical MV objects exist. If a later
 	// DuckLake publish fails, the DDL executor removes these rows before the retry.
 	add_profile_marker("create_mv_source_metadata", "rows=" + to_string(source_metadata_ddl.size()));
-	if (staged_cross_catalog_replace) {
-		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::HISTORY_TABLE, view_name));
-		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::PROFILE_TABLE, view_name));
-	}
-	// A replacement whose data commits before its metadata registers its sources, watermarks and definition together.
-	const bool staged_metadata_replace = parse_data_ref.is_replace && (target_is_ducklake || metadata_spans_databases);
-	const bool metadata_in_transaction = target_is_ducklake || staged_metadata_replace;
-	if (metadata_in_transaction) {
+	if (batch_ducklake_creation) {
 		// Physical objects are committed; register their native metadata atomically
 		// without paying a separate durable commit for every row and watermark.
 		ddl.push_back("BEGIN TRANSACTION");
 	}
-	if (staged_metadata_replace) {
+	if (staged_cross_catalog_replace) {
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::DELTA_TABLES_TABLE, view_name));
+		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::HISTORY_TABLE, view_name));
+		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::PROFILE_TABLE, view_name));
 	}
 	ddl.insert(ddl.end(), source_metadata_ddl.begin(), source_metadata_ddl.end());
 	ddl.insert(ddl.end(), native_watermark_ddl.begin(), native_watermark_ddl.end());
@@ -2632,7 +2615,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Snapshot physical placements before deleting old ownership. Retained sources
 	// still use the same delta; removed sources can be dropped only when no other
 	// view in any metadata catalog owns them. The mutation gate protects this check.
-	vector<string> source_cleanup_ddl;
 	for (auto &old_source : replaced_sources) {
 		bool retained = false;
 		for (auto &source_entry : source_table_info) {
@@ -2662,15 +2644,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			// external orphan only after publication commits; rollback discards it.
 			TransactionalMVLockState::Get(context).DeferUnusedSourceDeltaCleanup(old_source);
 		} else {
-			source_cleanup_ddl.push_back(std::move(cleanup));
+			ddl.push_back(cleanup);
 		}
 	}
-	if (metadata_in_transaction) {
+	if (batch_ducklake_creation) {
 		add_profile_marker("create_mv_metadata_commit");
 		ddl.push_back("COMMIT");
 	}
-	// Removed sources' deltas can be in other databases than the metadata: drop them after its commit.
-	ddl.insert(ddl.end(), source_cleanup_ddl.begin(), source_cleanup_ddl.end());
 	add_cleanup(SqlUtils::DeleteViewRowsSQL(openivm::MV_DEPS_TABLE, view_name, "child_view"));
 	add_cleanup(SqlUtils::DeleteViewRowsSQL(openivm::VIEWS_TABLE, view_name));
 
