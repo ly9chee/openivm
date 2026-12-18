@@ -755,7 +755,7 @@ SELECT (SELECT count(*) FROM (FROM legacy_join EXCEPT ALL FROM legacy_expected))
 ----
 0	0
 
-# A DuckLake replacement commits its tables before its metadata, so it keeps the recorded TimeZone.
+# Replacing a DuckLake view is not atomic, so it is refused. Dropping and creating the view works.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
 
@@ -777,16 +777,13 @@ SET TimeZone = 'America/Los_Angeles';
 statement ok
 CREATE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
 
-statement ok
-SET TimeZone = 'UTC';
-
 statement error
 CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
 ----
-cannot change its TimeZone from 'America/Los_Angeles'
+would not be atomic. Drop it first: DROP MATERIALIZED VIEW
 
 statement ok
-SET TimeZone = 'America/Los_Angeles';
+DROP MATERIALIZED VIEW tz_dl.mv_lake_zone;
 
 statement ok
 CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_zone AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM tz_dl.t;
@@ -839,23 +836,33 @@ SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_legacy EXCEPT ALL SELE
 ----
 0	0
 
-# A snapshot-published view refuses every replacement, so the error does not suggest retrying in its zone.
+# Reclassification reads the recorded TimeZone from the view's registry, here another schema than the caller's.
 statement ok
-SET openivm_snapshot_publication = true;
+SET openivm_metadata_schema = 'ivm';
 
 statement ok
-CREATE MATERIALIZED VIEW tz_dl.mv_lake_pub AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
+SET TimeZone = 'America/Los_Angeles';
 
 statement ok
-SET TimeZone = 'Asia/Tokyo';
-
-statement error
-CREATE OR REPLACE MATERIALIZED VIEW tz_dl.mv_lake_pub AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
-----
-not supported for snapshot-published materialized views
+CREATE MATERIALIZED VIEW tz_dl.mv_lake_ivm AS SELECT ts::TIMESTAMPTZ AS z FROM tz_dl.t;
 
 statement ok
 SET TimeZone = 'UTC';
 
 statement ok
-RESET openivm_snapshot_publication;
+UPDATE ivm.openivm_views SET type = 3, reclassification_query = sql_string, classification_version = 'previous'
+WHERE view_sql_name = 'mv_lake_ivm';
+
+statement ok
+PRAGMA refresh('tz_dl.mv_lake_ivm');
+
+query ITT
+SELECT type, full_refresh_reason, creation_timezone FROM ivm.openivm_views WHERE view_sql_name = 'mv_lake_ivm';
+----
+2	NULL	America/Los_Angeles
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM tz_dl.mv_lake_ivm EXCEPT ALL SELECT timezone('America/Los_Angeles', ts) FROM tz_dl.t)),
+       (SELECT count(*) FROM (SELECT timezone('America/Los_Angeles', ts) FROM tz_dl.t EXCEPT ALL SELECT * FROM tz_dl.mv_lake_ivm));
+----
+0	0

@@ -293,15 +293,20 @@ other dialects.
   casts that read it remain non-deterministic for them. A full-refresh view of an older OpenIVM
   version that reclassification rebuilds records the refreshing session's `TimeZone`; one that
   keeps its storage keeps a NULL `creation_timezone`. A DuckLake one that would be incremental only
-  under a recorded `TimeZone` stays on full refresh with a NULL `creation_timezone`. A
-  `CREATE OR REPLACE` of a DuckLake view, or of a native view with metadata in another database,
-  cannot change a recorded `TimeZone`: drop and create the view instead.
+  under a recorded `TimeZone` stays on full refresh with a NULL `creation_timezone`.
   `openivm_compile_with_facts` plans under the recorded `TimeZone`, but an external executor
   must also run the program under it. ICU reads these casts in the session's `Calendar` too, so
   the zone is recorded only for a view created under the Gregorian calendar (the default), and
   its refreshes pin that calendar with the zone. A view created under another `Calendar`
   records no `TimeZone`: it refreshes under the refreshing session's `TimeZone` and `Calendar`,
   and a projection that depends on them uses full refresh.
+
+- **`CREATE OR REPLACE` that would not be atomic is refused.** When a view's data is in
+  DuckLake, or its OpenIVM metadata is in another database than its data, the data and the
+  metadata commit separately, and a replacement stopped between them could leave the old
+  metadata over the new data. `CREATE OR REPLACE MATERIALIZED VIEW` of such an existing view
+  fails; run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW` instead. A new name is
+  created as usual, and native views with metadata in the same database are replaced as before.
 
 - **Refresh after overlapping native writes inside an explicit transaction.** A native
   refresh that runs in the caller's transaction reports a conflict if another connection

@@ -328,6 +328,8 @@ inside an explicit transaction, whose snapshot can predate the parent's state.
 - **Metadata and data commit separately.** View data is published atomically in DuckLake. OpenIVM commits control
   metadata and source watermarks in a separate transaction. CREATE and `DROP VIEW` are also staged across catalogs.
   See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
+- **`CREATE OR REPLACE` of an existing DuckLake view is refused.** Its data and its metadata commit separately, so a
+  replacement could stop between them. Run `DROP MATERIALIZED VIEW` and then `CREATE MATERIALIZED VIEW`.
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.
 

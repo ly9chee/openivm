@@ -1301,7 +1301,7 @@ statement error
 CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, CAST(txt AS INTEGER) AS v FROM lifecycle_dl.replace_src;
 ----
-Could not convert
+would not be atomic
 
 query II
 SELECT id, v FROM lifecycle_dl.replace_mv;
@@ -1316,7 +1316,10 @@ WHERE database_name = 'lifecycle_dl'
 0
 
 statement ok
-CREATE OR REPLACE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
+DROP MATERIALIZED VIEW lifecycle_dl.replace_mv;
+
+statement ok
+CREATE MATERIALIZED VIEW lifecycle_dl.replace_mv AS
 SELECT id, length(txt) AS v FROM lifecycle_dl.replace_src;
 
 statement ok

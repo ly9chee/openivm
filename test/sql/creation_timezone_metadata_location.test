@@ -1,5 +1,5 @@
 # name: test/sql/creation_timezone_metadata_location.test
-# description: a native replacement with metadata in another database keeps the recorded TimeZone
+# description: a native view with its metadata in another database refuses CREATE OR REPLACE, which would not be atomic
 # group: [sql]
 
 require openivm
@@ -18,23 +18,24 @@ INSERT INTO data.main.t VALUES ('2024-01-01 00:00:00');
 SET TimeZone = 'America/Los_Angeles';
 CREATE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z FROM data.main.t;
 
-# The data commits before the metadata in another database, so a replacement cannot change the zone.
-statement ok
-SET TimeZone = 'UTC';
-
 statement error
-CREATE OR REPLACE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM data.main.t;
+CREATE OR REPLACE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z FROM data.main.t;
 ----
-cannot change its TimeZone from 'America/Los_Angeles'
+would not be atomic. Drop it first: DROP MATERIALIZED VIEW
 
+# Dropping and creating the view works, and CREATE OR REPLACE of a new name creates it.
 statement ok
-SET TimeZone = 'America/Los_Angeles';
-CREATE OR REPLACE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM data.main.t;
+DROP MATERIALIZED VIEW data.main.mv;
+CREATE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM data.main.t;
+CREATE OR REPLACE MATERIALIZED VIEW data.main.mv_new AS SELECT ts::TIMESTAMPTZ AS z FROM data.main.t;
 INSERT INTO data.main.t VALUES ('2024-01-02 00:00:00');
 PRAGMA refresh('data.main.mv');
+PRAGMA refresh('data.main.mv_new');
 
-query II
+query IIII
 SELECT (SELECT count(*) FROM (SELECT * FROM data.main.mv EXCEPT ALL SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t)),
-       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv));
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv)),
+       (SELECT count(*) FROM (SELECT * FROM data.main.mv_new EXCEPT ALL SELECT ts::TIMESTAMPTZ FROM data.main.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv_new));
 ----
-0	0
+0	0	0	0
