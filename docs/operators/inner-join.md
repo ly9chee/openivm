@@ -89,8 +89,8 @@ The join result is a projection, so the upsert uses [counting-based consolidatio
 ## Regular-table N-term compilation
 
 Eligible regular-table joins use an N-term telescoping rule, both when OpenIVM compiles
-refresh SQL for an external engine and when an in-process refresh finds three or more
-changed join inputs. For a join over N leaves, the compiler emits at most N terms instead
+refresh SQL ahead of execution and when a direct refresh (a `PRAGMA refresh` outside an
+explicit transaction) finds three or more changed join inputs. For a join over N leaves, the compiler emits at most N terms instead
 of 2^N − 1:
 
 ```
@@ -115,14 +115,17 @@ treats every leaf with no pending delta rows the same way.
 
 The regular N-term path applies only when all of these conditions hold:
 
-- OpenIVM is compiling SQL for an external engine (`compile_only`), or an in-process refresh
-  has at least three join leaves with pending delta rows. Inclusion-exclusion builds one term
+- OpenIVM is compiling SQL ahead of execution (`compile_only`), or a direct refresh has at
+  least three join leaves with pending delta rows. `compile_only` covers external engines and
+  a `PRAGMA refresh` inside the caller's explicit transaction, whose pending deltas the planner
+  cannot count, so `BEGIN; PRAGMA refresh('user_orders'); COMMIT;` telescopes even when only
+  two inputs changed. Inclusion-exclusion builds one term
   per non-empty subset of the changed leaves, so three changed leaves cost 7 terms against 3
   and six cost 63 against 6, and every term scans the other inputs. With one or two changed
-  leaves the in-process refresh keeps inclusion-exclusion and its FK and key-domain pruning.
-  The in-process path also requires `openivm_skip_empty_deltas` (default `true`), which
+  leaves a direct refresh keeps inclusion-exclusion and its FK and key-domain pruning.
+  The direct path also requires `openivm_skip_empty_deltas` (default `true`), which
   detects the changed leaves.
-  A join with a DuckLake leaf never takes the in-process path: it uses the
+  A join with a DuckLake leaf never takes the direct path: it uses the
   [DuckLake N-term rule](../ducklake.md#n-term-telescoping-join-rule) when every leaf is a DuckLake
   scan and `openivm_ducklake_nterm` is enabled, and inclusion-exclusion otherwise.
 - The materialized view is a `SIMPLE_PROJECTION`.
@@ -131,11 +134,11 @@ The regular N-term path applies only when all of these conditions hold:
   each term demotes only the LEFT JOIN whose right subtree holds that term's delta leaf, and the
   [left join](left-join.md) partial-recompute upsert fixes NULL-padded rows.
 - Every leaf is a supported table scan or transparent single-input projection.
-- For inner-only joins compiled for an external engine, FK-aware pruning would not remove
+- For inner-only joins compiled ahead of execution, FK-aware pruning would not remove
   inclusion-exclusion terms.
 
 OpenIVM keeps inclusion-exclusion for FULL outer joins, aggregates, unsupported leaf shapes,
-in-process refreshes with fewer than three changed leaves, and cases where FK pruning
+direct refreshes with fewer than three changed leaves, and cases where FK pruning
 produces a smaller plan.
 
 Disable regular-table N-term compilation with:
