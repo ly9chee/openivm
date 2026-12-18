@@ -1779,7 +1779,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		for (auto &aux_table : replaced_auxiliary_tables) {
 			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
 		}
-		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::DELTA_TABLES_TABLE, view_name));
+		if (!metadata_spans_databases) {
+			ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::DELTA_TABLES_TABLE, view_name));
+		}
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::HISTORY_TABLE, view_name));
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::PROFILE_TABLE, view_name));
 	}
@@ -2242,11 +2244,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
 		if (parse_data_ref.reclassify) {
 			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
-		} else {
-			// The swap commits before the metadata. Mark the view first: a program that stops in between leaves the
-			// replaced view's metadata, which then recomputes. The metadata transaction below clears the mark.
-			ddl.push_back("UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-			              " SET refresh_in_progress = true WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
@@ -2571,13 +2568,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::HISTORY_TABLE, view_name));
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::PROFILE_TABLE, view_name));
 	}
-	if (target_is_ducklake) {
+	// A replacement whose data commits before its metadata changes its sources, watermarks and definition together:
+	// a program stopped before the commit leaves the replaced view's metadata whole, never without sources.
+	const bool staged_metadata_replace = parse_data_ref.is_replace && (target_is_ducklake || metadata_spans_databases);
+	const bool metadata_in_transaction = target_is_ducklake || staged_metadata_replace;
+	if (metadata_in_transaction) {
 		// Physical objects are committed; register their native metadata atomically
-		// without paying a separate durable commit for every row and watermark. A
-		// replacement's sources, watermarks and definition change together.
+		// without paying a separate durable commit for every row and watermark.
 		ddl.push_back("BEGIN TRANSACTION");
 	}
-	if (staged_cross_catalog_replace) {
+	if (staged_metadata_replace) {
 		ddl.push_back(SqlUtils::DeleteViewRowsSQL(openivm::DELTA_TABLES_TABLE, view_name));
 	}
 	ddl.insert(ddl.end(), source_metadata_ddl.begin(), source_metadata_ddl.end());
@@ -2656,7 +2656,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			source_cleanup_ddl.push_back(std::move(cleanup));
 		}
 	}
-	if (target_is_ducklake) {
+	if (metadata_in_transaction) {
 		add_profile_marker("create_mv_metadata_commit");
 		ddl.push_back("COMMIT");
 	}

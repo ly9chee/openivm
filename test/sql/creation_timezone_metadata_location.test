@@ -38,3 +38,24 @@ SELECT (SELECT count(*) FROM (SELECT * FROM data.main.mv EXCEPT ALL SELECT ts::T
        (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv));
 ----
 0	0
+
+# The replacement registers its sources in the metadata transaction that publishes it. A program stopped before
+# that keeps the replaced view's sources, so the next insert is still applied.
+statement ok
+SET openivm_test_fail_point = 'create_mv_source_metadata';
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW data.main.mv AS SELECT ts::TIMESTAMPTZ AS z, 1 AS one FROM data.main.t;
+----
+test fail point 'create_mv_source_metadata' simulated a process crash
+
+statement ok
+SET openivm_test_fail_point = '';
+INSERT INTO data.main.t VALUES ('2024-01-03 00:00:00');
+PRAGMA refresh('data.main.mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM data.main.mv EXCEPT ALL SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t)),
+       (SELECT count(*) FROM (SELECT ts::TIMESTAMPTZ, 1 FROM data.main.t EXCEPT ALL SELECT * FROM data.main.mv));
+----
+0	0
