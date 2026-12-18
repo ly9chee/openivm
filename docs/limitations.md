@@ -292,8 +292,10 @@ other dialects.
   have a NULL `creation_timezone`: they refresh under the refreshing session's `TimeZone`, and
   casts that read it remain non-deterministic for them. A full-refresh view of an older OpenIVM
   version that reclassification rebuilds records the refreshing session's `TimeZone`; one that
-  keeps its storage keeps a NULL `creation_timezone`. A DuckLake `CREATE OR REPLACE` cannot
-  change a recorded `TimeZone`.
+  keeps its storage keeps a NULL `creation_timezone`. A DuckLake one that would be incremental only
+  under a recorded `TimeZone` stays on full refresh with a NULL `creation_timezone`. A
+  `CREATE OR REPLACE` of a DuckLake view, or of a native view with metadata in another database,
+  cannot change a recorded `TimeZone`: drop and create the view instead.
   `openivm_compile_with_facts` plans under the recorded `TimeZone`, but an external executor
   must also run the program under it. ICU reads these casts in the session's `Calendar` too, so
   the zone is recorded only for a view created under the Gregorian calendar (the default), and
